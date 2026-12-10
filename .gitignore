@@ -1,0 +1,8 @@
+/caracol.conf
+/dist/
+/.deps/
+target/
+.DS_Store
+__pycache__/
+*.pyc
+/branding/out/

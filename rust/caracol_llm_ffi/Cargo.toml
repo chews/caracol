@@ -1,0 +1,38 @@
+# caracol_llm_ffi: the local model of Caracol as a C library. The browser's
+# caracol_llm utility process calls it through caracol_llm.h (in the patched
+# Chromium tree). scripts/build-deps.sh builds and tests it:
+#   cargo build --release -j 2
+#   CARACOL_LLM_HEADER=<chromium src>/chrome/services/caracol_llm/caracol_llm.h cargo test --release -j 2
+[package]
+name = "caracol_llm_ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "AGPL-3.0-or-later"
+build = "build.rs"
+
+# A workspace of its own, so cargo never looks for a parent workspace.
+[workspace]
+
+[lib]
+name = "caracol_llm" # libcaracol_llm.dylib
+crate-type = ["cdylib"]
+
+[dependencies]
+# Engine source is used unchanged at the reviewed commit (deps.conf RULLAMA_COMMIT;
+# build.rs ENGINE_COMMIT must match it).
+rullama-engine = { git = "https://github.com/Brainwires/rullama-framework", rev = "30458c1cd77e7252407f8aba03e7b0c8094d843d" }
+serde_json = "1"
+sha2 = "0.10"
+pollster = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+# panic must stay "unwind": every entry point catches panics (lib.rs).

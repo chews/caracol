@@ -1,0 +1,22 @@
+# Copy to caracol.conf (not committed) and edit. The scripts read it.
+
+# Chromium checkout, the folder gclient calls "src". scripts/fetch-chromium.sh
+# creates it when missing (about 100 GB with a build).
+CHROMIUM_SRC=$HOME/chromium/src
+# depot_tools: when gclient is not on PATH (default: next to the gclient checkout).
+#DEPOT_TOOLS=$HOME/depot_tools
+
+# Identity. BUNDLE_ID goes into Chromium's BRANDING; the File Provider extension
+# gets <BUNDLE_ID>.FileProvider. Use a bundle ID that you own.
+BUNDLE_ID=com.example.Caracol
+# Apple team ID (10 characters). Empty: ad-hoc signature (see README.md, Signing).
+TEAM_ID=
+# Provisioning profile; empty: the newest wildcard (TEAM_ID.*) profile from Xcode.
+SIGN_PROFILE=
+
+# Compile jobs. About one per 2.5 GB of RAM; 6 on a 16 GB Mac.
+JOBS=6
+# 1 = also build the FUSE-T/macFUSE TabFS helpers (helpers/tabfs; FUSE-T must be installed).
+BUILD_FUSE=0
+# Where build-deps.sh keeps the relate clone and cargo's target folder.
+#DEPS_DIR=$HOME/caracol-deps

@@ -1,0 +1,5 @@
+# Build products: scripts/build.sh (BUILD_FUSE=1) builds them from source.
+/caracol_tabfs
+/caracol_tabfs_macfuse
+*.dSYM/
+*.o

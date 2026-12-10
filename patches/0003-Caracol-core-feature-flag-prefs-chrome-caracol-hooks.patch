@@ -1,0 +1,4097 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Hughes <157905+chews@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:00:00 -0800
+Subject: [PATCH 3/6] Caracol core: feature flag, prefs, chrome://caracol,
+ hooks
+
+The kCaracol feature, its prefs and status page, the helper supervisor, and the
+hooks into browser start-up, prefs and tab helpers. Each capability is off by pref.
+
+diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
+index 5386c5281d..1356af369b 100644
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1102,6 +1102,7 @@ source_set("core") {
+     "//chrome/browser/browsing_data",
+     "//chrome/browser/browsing_data:constants",
+     "//chrome/browser/btm",
++    "//chrome/browser/caracol:hooks",
+     "//chrome/browser/component_updater",
+     "//chrome/browser/content_settings",
+     "//chrome/browser/content_settings:content_settings_factory",
+@@ -2488,6 +2489,7 @@ source_set("browser") {
+     "//chrome/browser/profiles:profile_manager_impl",
+     "//chrome/browser/profiles:profile_util_impl",
+     "//chrome/browser/profiles:profiles_extra_parts_impl",
++    "//chrome/browser/caracol:hooks_impl",
+     "//chrome/browser/profiles:renderer_updater",
+     "//chrome/browser/push_messaging",
+     "//chrome/browser/push_messaging:impl",
+diff --git a/chrome/browser/caracol/BUILD.gn b/chrome/browser/caracol/BUILD.gn
+new file mode 100644
+index 0000000000..2a913fd738
+--- /dev/null
++++ b/chrome/browser/caracol/BUILD.gn
+@@ -0,0 +1,90 @@
++# Copyright 2026 The Caracol Authors
++# SPDX-License-Identifier: AGPL-3.0-or-later
++
++import("//testing/test.gni")
++
++# Building //chrome/browser/caracol builds all of Caracol's browser code.
++group("caracol") {
++  public_deps = [ ":hooks" ]
++  deps = [ ":hooks_impl" ]
++}
++
++# The feature and the pref names: base only. Targets reachable from
++# caracol_unittests use this, never :common (which reaches Profile, and so
++# //content and //chrome/browser:core symbols, at link time).
++source_set("features") {
++  sources = [
++    "caracol_features.cc",
++    "caracol_features.h",
++    "pref_names.h",
++  ]
++  public_deps = [ "//base" ]
++}
++
++# Shared by every component. Light: no dep on any component.
++source_set("common") {
++  sources = [
++    "caracol_paths.cc",
++    "caracol_paths.h",
++    "status_sections.cc",
++    "status_sections.h",
++  ]
++  public_deps = [
++    ":features",
++    "//base",
++  ]
++  deps = [
++    "//chrome/browser/profiles:profile",
++    "//chrome/common:constants",
++  ]
++}
++
++# Headers that upstream files include (patches 0002, 0003). Headers only, so
++# //chrome/browser:core, prefs and ui/tabs can depend on it without a cycle;
++# the code is in :hooks_impl, which only //chrome/browser:browser depends on
++# (the stock "foo" / "foo:impl" split).
++source_set("hooks") {
++  sources = [
++    "caracol_prefs.h",
++    "caracol_tab_helpers.h",
++    "chrome_browser_main_extra_parts_caracol.h",
++  ]
++  public_deps = [ "//chrome/browser:main_extra_parts" ]
++}
++
++source_set("hooks_impl") {
++  sources = [
++    "caracol_prefs.cc",
++    "caracol_tab_helpers.cc",
++    "chrome_browser_main_extra_parts_caracol.cc",
++  ]
++  deps = [
++    ":common",
++    ":hooks",
++    "//base",
++    "//chrome/browser/caracol/intelligence",
++    "//chrome/browser/caracol/memory",
++    "//chrome/browser/caracol/supervisor",
++    "//chrome/browser/caracol/tabfs:impl",
++    "//chrome/browser/caracol/ui",
++    "//components/pref_registry",
++    "//content/public/browser",
++  ]
++  # The TabFS File Provider extension; build-caracol.sh copies it into
++  # Contents/PlugIns.
++  data_deps = [ "//chrome/browser/caracol/tabfs/file_provider:appex" ]
++}
++
++# Fast, small unit tests: autoninja -C out/Release caracol_unittests
++test("caracol_unittests") {
++  deps = [
++    # base's launcher plus Mojo core init: the intelligence tests bind a fake
++    # LocalModel remote.
++    "//mojo/core/test:run_all_unittests",
++    "//chrome/browser/caracol/intelligence:unit_tests",
++    "//chrome/browser/caracol/memory:unit_tests",
++    "//chrome/browser/caracol/supervisor:unit_tests",
++    "//chrome/browser/caracol/tabfs:unit_tests",
++    "//chrome/browser/caracol/ui:unit_tests",
++  ]
++}
+diff --git a/chrome/browser/caracol/caracol_features.cc b/chrome/browser/caracol/caracol_features.cc
+new file mode 100644
+index 0000000000..a9f7594828
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_features.cc
+@@ -0,0 +1,17 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/caracol_features.h"
++
++namespace caracol {
++
++// On by default: Caracol is its own app. Each capability stays off through
++// its own pref until the user turns it on on chrome://caracol.
++// --disable-features=Caracol gives stock behaviour.
++BASE_FEATURE(kCaracol, base::FEATURE_ENABLED_BY_DEFAULT);
++
++bool IsCaracolEnabled() {
++  return base::FeatureList::IsEnabled(kCaracol);
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/caracol_features.h b/chrome/browser/caracol/caracol_features.h
+new file mode 100644
+index 0000000000..a7bae4de3a
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_features.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_CARACOL_FEATURES_H_
++#define CHROME_BROWSER_CARACOL_CARACOL_FEATURES_H_
++
++#include "base/feature_list.h"
++
++namespace caracol {
++
++// The one switch for all Caracol behaviour. On by default; every capability
++// is still off until its own pref is on. --disable-features=Caracol turns
++// all of Caracol off (stock behaviour). Defined in caracol_features.cc.
++BASE_DECLARE_FEATURE(kCaracol);
++
++// Shorthand for base::FeatureList::IsEnabled(kCaracol). Any thread.
++bool IsCaracolEnabled();
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_CARACOL_FEATURES_H_
+diff --git a/chrome/browser/caracol/caracol_paths.cc b/chrome/browser/caracol/caracol_paths.cc
+new file mode 100644
+index 0000000000..4db555c9f2
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_paths.cc
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/caracol_paths.h"
++
++#include "base/path_service.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/chrome_paths.h"
++
++namespace caracol {
++
++namespace {
++constexpr base::FilePath::CharType kCaracolDirName[] =
++    FILE_PATH_LITERAL("Caracol");
++}  // namespace
++
++base::FilePath GetProfileDataDir(Profile* profile) {
++  return profile->GetOriginalProfile()->GetPath().Append(kCaracolDirName);
++}
++
++base::FilePath GetBrowserDataDir() {
++  return base::PathService::CheckedGet(chrome::DIR_USER_DATA)
++      .Append(kCaracolDirName);
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/caracol_paths.h b/chrome/browser/caracol/caracol_paths.h
+new file mode 100644
+index 0000000000..d5de0eab21
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_paths.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_CARACOL_PATHS_H_
++#define CHROME_BROWSER_CARACOL_CARACOL_PATHS_H_
++
++#include "base/files/file_path.h"
++
++class Profile;
++
++namespace caracol {
++
++// "<profile dir>/Caracol". Per-profile Caracol data. Each component uses its
++// own subfolder: "tabfs", "memory" (relate store: "memory/graph"),
++// "intelligence". Does not create the folder; create it on a MayBlock()
++// sequence. Returns the original profile's folder for an OTR profile.
++base::FilePath GetProfileDataDir(Profile* profile);
++
++// "<user data dir>/Caracol". Browser-wide data: "models", "logs".
++// The user data dir is "~/Library/Application Support/<Product>" (patch 0001).
++base::FilePath GetBrowserDataDir();
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_CARACOL_PATHS_H_
+diff --git a/chrome/browser/caracol/caracol_prefs.cc b/chrome/browser/caracol/caracol_prefs.cc
+new file mode 100644
+index 0000000000..f479bdd071
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_prefs.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/caracol_prefs.h"
++
++#include "chrome/browser/caracol/intelligence/intelligence_prefs.h"
++#include "chrome/browser/caracol/pref_names.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++
++namespace caracol {
++
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterStringPref(prefs::kTabFsMode, prefs::kTabFsModeOff);
++  registry->RegisterBooleanPref(prefs::kTabFsAllowScripts, false);
++  registry->RegisterStringPref(prefs::kTabFsBackend,
++                               prefs::kTabFsBackendDefault);
++  registry->RegisterBooleanPref(prefs::kMemoryEnabled, false);
++  registry->RegisterBooleanPref(prefs::kMemoryPaused, false);
++  registry->RegisterListPref(prefs::kMemoryDenylist);
++  intelligence::RegisterProfilePrefs(registry);
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/caracol_prefs.h b/chrome/browser/caracol/caracol_prefs.h
+new file mode 100644
+index 0000000000..164d4b34c5
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_prefs.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_CARACOL_PREFS_H_
++#define CHROME_BROWSER_CARACOL_CARACOL_PREFS_H_
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}
++
++namespace caracol {
++
++// Registers every pref in pref_names.h. Called from RegisterProfilePrefs() in
++// chrome/browser/prefs/browser_prefs.cc (patch 0002), whatever the state of
++// kCaracol: a registered default changes nothing and is never written.
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_CARACOL_PREFS_H_
+diff --git a/chrome/browser/caracol/caracol_tab_helpers.cc b/chrome/browser/caracol/caracol_tab_helpers.cc
+new file mode 100644
+index 0000000000..bcbe8b301a
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_tab_helpers.cc
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/caracol_tab_helpers.h"
++
++#include "chrome/browser/caracol/caracol_features.h"
++#include "chrome/browser/caracol/memory/memory_tab_observer.h"
++
++namespace caracol {
++
++void AttachTabHelpers(content::WebContents* web_contents) {
++  if (!IsCaracolEnabled()) {
++    return;
++  }
++  // Components add their MaybeAttach(web_contents) calls here (ask
++  // `platform`).
++  memory::MemoryTabObserver::MaybeAttach(web_contents);
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/caracol_tab_helpers.h b/chrome/browser/caracol/caracol_tab_helpers.h
+new file mode 100644
+index 0000000000..bcbb81f702
+--- /dev/null
++++ b/chrome/browser/caracol/caracol_tab_helpers.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_CARACOL_TAB_HELPERS_H_
++#define CHROME_BROWSER_CARACOL_CARACOL_TAB_HELPERS_H_
++
++namespace content {
++class WebContents;
++}
++
++namespace caracol {
++
++// Attaches Caracol's per-tab helpers. Called from TabFeatures::Init() (patch
++// 0003) for every browser tab, normal and off-the-record; each helper decides
++// for itself. Does nothing when kCaracol is off.
++void AttachTabHelpers(content::WebContents* web_contents);
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_CARACOL_TAB_HELPERS_H_
+diff --git a/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.cc b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.cc
+new file mode 100644
+index 0000000000..d3c582e1ca
+--- /dev/null
++++ b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.cc
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h"
++
++#include <memory>
++
++#include "chrome/browser/caracol/caracol_features.h"
++#include "chrome/browser/caracol/intelligence/intelligence_service_factory.h"
++#include "chrome/browser/caracol/memory/memory_service_factory.h"
++#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
++#include "chrome/browser/caracol/tabfs/tabfs_service_factory.h"
++#include "chrome/browser/caracol/ui/caracol_ui.h"
++#include "content/public/browser/webui_config_map.h"
++
++namespace {
++
++// Builds every Caracol keyed-service factory before the first profile exists.
++// Components ask `platform` to add their factory here (contract platform.md).
++void EnsureFactoriesBuilt() {
++  caracol::intelligence::IntelligenceServiceFactory::GetInstance();
++  caracol::memory::MemoryServiceFactory::GetInstance();
++  caracol::tabfs::TabFsServiceFactory::GetInstance();
++}
++
++}  // namespace
++
++ChromeBrowserMainExtraPartsCaracol::ChromeBrowserMainExtraPartsCaracol() =
++    default;
++ChromeBrowserMainExtraPartsCaracol::~ChromeBrowserMainExtraPartsCaracol() =
++    default;
++
++void ChromeBrowserMainExtraPartsCaracol::PreProfileInit() {
++  if (!caracol::IsCaracolEnabled()) {
++    return;
++  }
++  EnsureFactoriesBuilt();
++  content::WebUIConfigMap::GetInstance().AddWebUIConfig(
++      std::make_unique<caracol::CaracolUIConfig>());
++}
++
++void ChromeBrowserMainExtraPartsCaracol::PostMainMessageLoopRun() {
++  if (auto* supervisor = caracol::HelperSupervisor::Get()) {
++    supervisor->Shutdown();
++  }
++}
+diff --git a/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h
+new file mode 100644
+index 0000000000..6a99a2df86
+--- /dev/null
++++ b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_CHROME_BROWSER_MAIN_EXTRA_PARTS_CARACOL_H_
++#define CHROME_BROWSER_CARACOL_CHROME_BROWSER_MAIN_EXTRA_PARTS_CARACOL_H_
++
++#include "chrome/browser/chrome_browser_main_extra_parts.h"
++
++// Caracol's only entry point into browser start-up and shutdown (added by
++// patch 0002 in chrome_browser_main.cc). Does nothing when kCaracol is off.
++class ChromeBrowserMainExtraPartsCaracol : public ChromeBrowserMainExtraParts {
++ public:
++  ChromeBrowserMainExtraPartsCaracol();
++  ChromeBrowserMainExtraPartsCaracol(
++      const ChromeBrowserMainExtraPartsCaracol&) = delete;
++  ChromeBrowserMainExtraPartsCaracol& operator=(
++      const ChromeBrowserMainExtraPartsCaracol&) = delete;
++  ~ChromeBrowserMainExtraPartsCaracol() override;
++
++  // ChromeBrowserMainExtraParts:
++  void PreProfileInit() override;
++  void PostMainMessageLoopRun() override;
++};
++
++#endif  // CHROME_BROWSER_CARACOL_CHROME_BROWSER_MAIN_EXTRA_PARTS_CARACOL_H_
+diff --git a/chrome/browser/caracol/pref_names.h b/chrome/browser/caracol/pref_names.h
+new file mode 100644
+index 0000000000..0b17609d2a
+--- /dev/null
++++ b/chrome/browser/caracol/pref_names.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_PREF_NAMES_H_
++#define CHROME_BROWSER_CARACOL_PREF_NAMES_H_
++
++// Every Caracol pref name, in one list. All are per-profile prefs.
++// Registration: caracol::RegisterProfilePrefs() (caracol_prefs.cc, owner
++// `platform`) registers the tabfs and memory prefs itself and calls
++// caracol::intelligence::RegisterProfilePrefs() for the intelligence prefs
++// (owner `intel`, because their defaults are data it owns).
++// A new pref: ask `platform` to add the name here.
++
++namespace caracol::prefs {
++
++// TabFS. String: "off" | "read_only" | "read_write". Default "off".
++inline constexpr char kTabFsMode[] = "caracol.tabfs.mode";
++inline constexpr char kTabFsModeOff[] = "off";
++inline constexpr char kTabFsModeReadOnly[] = "read_only";
++inline constexpr char kTabFsModeReadWrite[] = "read_write";
++// Bool. Allow routes that run script in a page. Default false.
++inline constexpr char kTabFsAllowScripts[] = "caracol.tabfs.allow_scripts";
++// String: "fileprovider" | "fuse-t" | "macfuse" (parsed by
++// tabfs/tabfs_backends.h). Default "fileprovider".
++inline constexpr char kTabFsBackend[] = "caracol.tabfs.backend";
++inline constexpr char kTabFsBackendDefault[] = "fileprovider";
++
++// Memory graph. Bool, default false.
++inline constexpr char kMemoryEnabled[] = "caracol.memory.enabled";
++// Bool, default false. True: indexing paused, search still works.
++inline constexpr char kMemoryPaused[] = "caracol.memory.paused";
++// List of strings (host patterns), default empty. Never indexed.
++inline constexpr char kMemoryDenylist[] = "caracol.memory.denylist";
++
++// Intelligence (registered by `intel`; types and defaults in
++// contracts/intelligence.md section 3).
++// Bool, default false.
++inline constexpr char kIntelligenceEnabled[] = "caracol.intelligence.enabled";
++// List of dicts, default: the built-in profiles.
++inline constexpr char kIntelligenceProfiles[] = "caracol.intelligence.profiles";
++// String profile id. Default "anthropic".
++inline constexpr char kIntelligenceChatProfile[] =
++    "caracol.intelligence.chat_profile";
++// String profile id. Default "local".
++inline constexpr char kIntelligenceEmbedProfile[] =
++    "caracol.intelligence.embed_profile";
++
++}  // namespace caracol::prefs
++
++#endif  // CHROME_BROWSER_CARACOL_PREF_NAMES_H_
+diff --git a/chrome/browser/caracol/status_sections.cc b/chrome/browser/caracol/status_sections.cc
+new file mode 100644
+index 0000000000..53ee72c67d
+--- /dev/null
++++ b/chrome/browser/caracol/status_sections.cc
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/status_sections.h"
++
++#include <utility>
++
++#include "base/no_destructor.h"
++
++namespace caracol {
++
++namespace {
++std::vector<StatusSection>& Sections() {
++  static base::NoDestructor<std::vector<StatusSection>> sections;
++  return *sections;
++}
++}  // namespace
++
++void RegisterStatusSection(std::string id,
++                           std::string title,
++                           StatusSectionProvider provider) {
++  Sections().push_back(
++      {std::move(id), std::move(title), std::move(provider)});
++}
++
++const std::vector<StatusSection>& GetStatusSections() {
++  return Sections();
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/status_sections.h b/chrome/browser/caracol/status_sections.h
+new file mode 100644
+index 0000000000..08e5318827
+--- /dev/null
++++ b/chrome/browser/caracol/status_sections.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_STATUS_SECTIONS_H_
++#define CHROME_BROWSER_CARACOL_STATUS_SECTIONS_H_
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/values.h"
++
++class Profile;
++
++namespace caracol {
++
++// Returns the rows of one chrome://caracol section for `profile`, as
++// {"label": value}. The page shows each value as text (strings, numbers and
++// bools; nested values as JSON). Runs on the UI thread at each page refresh
++// (every 2 s while the page is open), so it must be cheap and must not block.
++using StatusSectionProvider =
++    base::RepeatingCallback<base::DictValue(Profile*)>;
++
++struct StatusSection {
++  std::string id;     // "tabfs", "memory", "intelligence".
++  std::string title;  // English; the page is not localized.
++  StatusSectionProvider provider;
++};
++
++// Adds a section to chrome://caracol. UI thread. Call it once, from your
++// keyed-service factory's constructor (factories are built before the first
++// profile, only when kCaracol is on). Sections show in registration order.
++void RegisterStatusSection(std::string id,
++                           std::string title,
++                           StatusSectionProvider provider);
++
++// For the chrome://caracol page.
++const std::vector<StatusSection>& GetStatusSections();
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_STATUS_SECTIONS_H_
+diff --git a/chrome/browser/caracol/supervisor/BUILD.gn b/chrome/browser/caracol/supervisor/BUILD.gn
+new file mode 100644
+index 0000000000..58d05c4115
+--- /dev/null
++++ b/chrome/browser/caracol/supervisor/BUILD.gn
+@@ -0,0 +1,27 @@
++# Copyright 2026 The Caracol Authors
++# SPDX-License-Identifier: AGPL-3.0-or-later
++
++source_set("supervisor") {
++  sources = [
++    "helper_supervisor.cc",
++    "helper_supervisor.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    "//chrome/browser/caracol:features",
++    "//chrome/common:constants",
++    "//crypto",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "helper_supervisor_unittest.cc" ]
++  deps = [
++    ":supervisor",
++    "//base",
++    "//base/test:test_support",
++    "//chrome/browser/caracol:features",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/caracol/supervisor/helper_supervisor.cc b/chrome/browser/caracol/supervisor/helper_supervisor.cc
+new file mode 100644
+index 0000000000..d4ee4aba27
+--- /dev/null
++++ b/chrome/browser/caracol/supervisor/helper_supervisor.cc
+@@ -0,0 +1,730 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_file.h"
++#include "base/logging.h"
++#include "base/notreached.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/process/launch.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/task/task_traits.h"
++#include "base/task/thread_pool.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/caracol/caracol_features.h"
++#include "chrome/common/chrome_paths_internal.h"
++#include "crypto/random.h"
++
++namespace caracol {
++
++namespace {
++
++constexpr base::TimeDelta kStartupPollInterval = base::Milliseconds(500);
++constexpr base::TimeDelta kStuckPollInterval = base::Seconds(3);
++
++// Set by Shutdown(); read by launch tasks, which may outlive the UI loop.
++std::atomic<bool> g_shutting_down{false};
++
++base::TaskTraits BlockingTraits() {
++  return {base::MayBlock(), base::WithBaseSyncPrimitives(),
++          base::TaskShutdownBehavior::BLOCK_SHUTDOWN};
++}
++
++sockaddr_in LoopbackAddress(uint16_t port) {
++  sockaddr_in addr = {};
++  addr.sin_family = AF_INET;
++  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  addr.sin_port = htons(port);
++  return addr;
++}
++
++// A free 127.0.0.1 port, or 0. Another process can take it before the helper
++// binds; the helper then exits and the restart picks a new port.
++uint16_t PickFreePort() {
++  base::ScopedFD fd(socket(AF_INET, SOCK_STREAM, 0));
++  if (!fd.is_valid()) {
++    return 0;
++  }
++  sockaddr_in addr = LoopbackAddress(0);
++  socklen_t len = sizeof(addr);
++  if (bind(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
++      getsockname(fd.get(), reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
++    return 0;
++  }
++  return ntohs(addr.sin_port);
++}
++
++bool PortAccepts(uint16_t port) {
++  base::ScopedFD fd(socket(AF_INET, SOCK_STREAM, 0));
++  if (!fd.is_valid()) {
++    return false;
++  }
++  sockaddr_in addr = LoopbackAddress(port);
++  return HANDLE_EINTR(connect(fd.get(), reinterpret_cast<sockaddr*>(&addr),
++                              sizeof(addr))) == 0;
++}
++
++// SIGTERM, wait `grace`, then SIGKILL if allowed. True when the process has
++// exited (and is reaped).
++bool TerminateProcess(base::Process process,
++                      base::TimeDelta grace,
++                      bool kill_after_grace) {
++  process.Terminate(0, /*wait=*/false);  // SIGTERM.
++  if (process.WaitForExitWithTimeout(grace, nullptr)) {
++    return true;
++  }
++  if (!kill_after_grace) {
++    LOG(WARNING) << "Caracol helper " << process.Pid()
++                 << " still running after SIGTERM; not killing it";
++    return false;
++  }
++  LOG(WARNING) << "Caracol helper " << process.Pid()
++               << " ignored SIGTERM; sending SIGKILL";
++  process.Terminate(base::Process::kResultCodeKilledBadMessage,
++                    /*wait=*/false);  // SIGKILL.
++  return process.WaitForExitWithTimeout(base::Seconds(5), nullptr);
++}
++
++}  // namespace
++
++struct HelperSupervisor::Helper {
++  HelperSpec spec;
++  ConnectedCallback on_connected;
++  // The current run; 0 = none. Replies for other runs are dropped.
++  uint64_t generation = 0;
++  // A launch task is in flight for `launch_generation`.
++  bool launching = false;
++  uint64_t launch_generation = 0;
++  HelperState state = HelperState::kStopped;
++  std::string reason;
++  base::Time since;
++  int restarts = 0;
++  int consecutive_failures = 0;
++  // Alive (or not yet known to be gone) until AfterProcessGone().
++  base::Process process;
++  // kLoopbackHttp: our end of the helper's stdin; closing it means "exit".
++  base::ScopedFD lifeline;
++  uint16_t port = 0;
++  std::string token;
++  base::TimeTicks launched_at;
++  base::OneShotTimer timer;
++  // A stop in progress; 0 = none. No launch while it is set.
++  uint64_t stop_id = 0;
++  AfterExit after_exit = AfterExit::kFail;
++  std::string exit_reason;
++};
++
++struct HelperSupervisor::LaunchResult {
++  base::Process process;
++  HelperConnection connection;
++  base::ScopedFD lifeline;
++  std::string error;
++  bool fatal = false;  // Do not retry (missing executable, bad spec).
++};
++
++struct HelperSupervisor::ProbeResult {
++  bool exited = false;
++  int exit_code = 0;
++  bool port_open = false;
++};
++
++HelperSpec::HelperSpec() = default;
++HelperSpec::HelperSpec(const HelperSpec&) = default;
++HelperSpec& HelperSpec::operator=(const HelperSpec&) = default;
++HelperSpec::~HelperSpec() = default;
++
++HelperConnection::HelperConnection() = default;
++HelperConnection::HelperConnection(HelperConnection&&) = default;
++HelperConnection& HelperConnection::operator=(HelperConnection&&) = default;
++HelperConnection::~HelperConnection() = default;
++
++std::string_view HelperStateName(HelperState state) {
++  switch (state) {
++    case HelperState::kStopped:
++      return "stopped";
++    case HelperState::kStarting:
++      return "starting";
++    case HelperState::kRunning:
++      return "running";
++    case HelperState::kBackingOff:
++      return "backing off";
++    case HelperState::kFailed:
++      return "failed";
++    case HelperState::kStopping:
++      return "stopping";
++    case HelperState::kStuck:
++      return "stuck";
++  }
++  NOTREACHED();
++}
++
++base::TimeDelta RestartDelay(int consecutive_failures) {
++  constexpr base::TimeDelta kMaxDelay = base::Seconds(60);
++  if (consecutive_failures <= 1) {
++    return base::Seconds(1);
++  }
++  if (consecutive_failures > 7) {
++    return kMaxDelay;
++  }
++  return std::min(base::Seconds(1 << (consecutive_failures - 1)), kMaxDelay);
++}
++
++std::string ExpandPlaceholders(std::string_view text,
++                               uint16_t port,
++                               std::string_view token) {
++  std::string result(text);
++  base::ReplaceSubstringsAfterOffset(&result, 0, "{port}",
++                                     base::NumberToString(port));
++  base::ReplaceSubstringsAfterOffset(&result, 0, "{token}", token);
++  return result;
++}
++
++// static
++HelperSupervisor* HelperSupervisor::Get() {
++  if (!IsCaracolEnabled()) {
++    return nullptr;
++  }
++  static base::NoDestructor<HelperSupervisor> instance;
++  return instance.get();
++}
++
++// static
++base::FilePath HelperSupervisor::HelperPath(std::string_view file_name) {
++  return chrome::GetFrameworkBundlePath()
++      .Append(FILE_PATH_LITERAL("Helpers"))
++      .Append(file_name);
++}
++
++HelperSupervisor::HelperSupervisor()
++    : blocking_runner_(
++          base::ThreadPool::CreateSequencedTaskRunner(BlockingTraits())) {}
++
++HelperSupervisor::~HelperSupervisor() = default;
++
++void HelperSupervisor::Start(HelperSpec spec, ConnectedCallback on_connected) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (shut_down_) {
++    return;
++  }
++  auto it = helpers_.find(spec.name);
++  if (it != helpers_.end()) {
++    // Replace: the new spec launches once the old process has exited.
++    Helper& helper = *it->second;
++    helper.spec = std::move(spec);
++    helper.on_connected = std::move(on_connected);
++    helper.restarts = 0;
++    helper.consecutive_failures = 0;
++    helper.exit_reason = "replaced";
++    EndRun(helper, AfterExit::kLaunch);
++    return;
++  }
++  auto helper = std::make_unique<Helper>();
++  helper->spec = std::move(spec);
++  helper->on_connected = std::move(on_connected);
++  Helper& ref = *helper;
++  helpers_[ref.spec.name] = std::move(helper);
++  Launch(ref);
++}
++
++void HelperSupervisor::Stop(const std::string& name) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  auto it = helpers_.find(name);
++  if (it == helpers_.end()) {
++    return;
++  }
++  it->second->exit_reason = "stopped";
++  EndRun(*it->second, AfterExit::kErase);  // May erase.
++}
++
++void HelperSupervisor::ReportUnhealthy(const std::string& name,
++                                       const std::string& reason) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  auto it = helpers_.find(name);
++  if (it == helpers_.end()) {
++    return;
++  }
++  Helper& helper = *it->second;
++  if (helper.generation == 0 || (helper.state != HelperState::kRunning &&
++                                 helper.state != HelperState::kStarting)) {
++    return;
++  }
++  HandleExit(helper, base::StrCat({"unhealthy: ", reason}), /*exited=*/false);
++}
++
++std::vector<HelperStatus> HelperSupervisor::GetStatus() const {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  std::vector<HelperStatus> result;
++  for (const auto& [name, helper] : helpers_) {
++    HelperStatus status;
++    status.name = name;
++    status.state = helper->state;
++    status.reason = helper->reason;
++    status.restarts = helper->restarts;
++    if (helper->process.IsValid()) {
++      status.pid = helper->process.Pid();
++    }
++    status.port = helper->port;
++    status.since = helper->since;
++    result.push_back(std::move(status));
++  }
++  return result;
++}
++
++void HelperSupervisor::Shutdown() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  shut_down_ = true;
++  g_shutting_down.store(true);
++  for (auto& [name, helper] : helpers_) {
++    if (helper->process.IsValid()) {
++      // In parallel; BLOCK_SHUTDOWN, so browser exit waits for the grace.
++      base::ThreadPool::PostTask(
++          FROM_HERE, BlockingTraits(),
++          base::BindOnce(base::IgnoreResult(&TerminateProcess),
++                         std::move(helper->process), helper->spec.stop_grace,
++                         helper->spec.kill_after_grace));
++    }
++  }
++  helpers_.clear();
++}
++
++// static
++HelperSupervisor::LaunchResult HelperSupervisor::LaunchOnBlockingSequence(
++    HelperSpec spec,
++    std::string token) {
++  LaunchResult result;
++  if (g_shutting_down.load()) {
++    result.fatal = true;
++    result.error = "browser is shutting down";
++    return result;
++  }
++  for (const std::string& arg : spec.args) {
++    if (arg.find("{token}") != std::string::npos) {
++      result.fatal = true;
++      result.error = "{token} in args (visible to ps); pass it in env";
++      return result;
++    }
++  }
++  if (!base::PathExists(spec.executable)) {
++    result.fatal = true;
++    result.error =
++        base::StrCat({"helper not found: ", spec.executable.value()});
++    return result;
++  }
++  const bool http = spec.transport == HelperTransport::kLoopbackHttp;
++  uint16_t port = 0;
++  if (http) {
++    port = PickFreePort();
++    if (!port) {
++      result.error = "no free loopback port";
++      return result;
++    }
++  }
++
++  base::ScopedFD stdin_read, stdin_write, stdout_read, stdout_write;
++  if (!base::CreatePipe(&stdin_read, &stdin_write) ||
++      (!http && !base::CreatePipe(&stdout_read, &stdout_write))) {
++    result.error = "could not create pipes";
++    return result;
++  }
++
++  std::vector<std::string> argv = {spec.executable.value()};
++  for (const std::string& arg : spec.args) {
++    argv.push_back(ExpandPlaceholders(arg, port, std::string_view()));
++  }
++  base::LaunchOptions options;
++  for (const auto& [key, value] : spec.env) {
++    options.environment[key] = ExpandPlaceholders(value, port, token);
++  }
++  options.current_directory = spec.working_dir;
++  options.fds_to_remap.emplace_back(stdin_read.get(), STDIN_FILENO);
++  if (!http) {
++    options.fds_to_remap.emplace_back(stdout_write.get(), STDOUT_FILENO);
++  }
++  // Helper stderr is inherited: it goes to the browser's stderr.
++  base::Process process = base::LaunchProcess(argv, options);
++  if (!process.IsValid()) {
++    result.error =
++        base::StrCat({"could not launch ", spec.executable.value()});
++    return result;
++  }
++  if (g_shutting_down.load()) {
++    // Shutdown() ran meanwhile; nobody will take this process.
++    stdin_write.reset();
++    TerminateProcess(std::move(process), spec.stop_grace,
++                     spec.kill_after_grace);
++    result.fatal = true;
++    result.error = "browser is shutting down";
++    return result;
++  }
++
++  result.process = std::move(process);
++  if (http) {
++    result.lifeline = std::move(stdin_write);
++    result.connection.port = port;
++    result.connection.token = std::move(token);
++  } else {
++    result.connection.to_helper = base::File(std::move(stdin_write));
++    result.connection.from_helper = base::File(std::move(stdout_read));
++  }
++  return result;
++}
++
++// static
++HelperSupervisor::ProbeResult HelperSupervisor::ProbeOnBlockingSequence(
++    base::Process process,
++    uint16_t port) {
++  ProbeResult result;
++  // A zero timeout does not wait; it reaps the child if it has exited.
++  result.exited =
++      process.WaitForExitWithTimeout(base::TimeDelta(), &result.exit_code);
++  if (!result.exited && port) {
++    result.port_open = PortAccepts(port);
++  }
++  return result;
++}
++
++void HelperSupervisor::Launch(Helper& helper) {
++  DCHECK(!helper.process.IsValid());
++  DCHECK(!helper.launching);
++  DCHECK_EQ(helper.stop_id, 0u);
++  helper.generation = next_generation_++;
++  helper.launching = true;
++  helper.launch_generation = helper.generation;
++  helper.launched_at = base::TimeTicks::Now();
++  helper.port = 0;
++  helper.token.clear();
++  if (helper.spec.transport == HelperTransport::kLoopbackHttp) {
++    helper.token = base::HexEncodeLower(crypto::RandBytesAsArray<32>());
++  }
++  SetState(helper, HelperState::kStarting, std::string());
++  blocking_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&HelperSupervisor::LaunchOnBlockingSequence, helper.spec,
++                     helper.token),
++      base::BindOnce(&HelperSupervisor::OnLaunched,
++                     weak_factory_.GetWeakPtr(), helper.spec.name,
++                     helper.generation));
++}
++
++void HelperSupervisor::OnLaunched(std::string name,
++                                  uint64_t generation,
++                                  LaunchResult result) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  auto it = helpers_.find(name);
++  if (it == helpers_.end() || !it->second->launching ||
++      it->second->launch_generation != generation) {
++    // Only after Shutdown(): no record is erased while a launch is in flight.
++    if (result.process.IsValid()) {
++      base::ThreadPool::PostTask(
++          FROM_HERE, BlockingTraits(),
++          base::BindOnce(base::IgnoreResult(&TerminateProcess),
++                         std::move(result.process), base::Seconds(2),
++                         /*kill_after_grace=*/false));
++    }
++    return;
++  }
++  Helper& helper = *it->second;
++  helper.launching = false;
++  helper.process = std::move(result.process);
++  if (helper.stop_id != 0) {
++    // A stop or replace came while launching: end this process first.
++    if (helper.process.IsValid()) {
++      StartTerminate(helper);
++    } else {
++      AfterProcessGone(helper);
++    }
++    return;
++  }
++  if (!helper.process.IsValid()) {
++    if (result.fatal) {
++      helper.generation = 0;
++      SetState(helper, HelperState::kFailed, std::move(result.error));
++      return;
++    }
++    HandleExit(helper, std::move(result.error), /*exited=*/true);
++    return;
++  }
++  helper.lifeline = std::move(result.lifeline);
++  helper.port = result.connection.port;
++  if (helper.spec.transport == HelperTransport::kLoopbackHttp) {
++    ScheduleHealthCheck(helper, kStartupPollInterval);
++    return;
++  }
++  SetState(helper, HelperState::kRunning, std::string());
++  ScheduleHealthCheck(helper, kHealthInterval);
++  // Last: the client may call Start() or Stop().
++  helper.on_connected.Run(std::move(result.connection));
++}
++
++void HelperSupervisor::ScheduleHealthCheck(Helper& helper,
++                                           base::TimeDelta delay) {
++  helper.timer.Start(
++      FROM_HERE, delay,
++      base::BindOnce(&HelperSupervisor::CheckHealth,
++                     weak_factory_.GetWeakPtr(), helper.spec.name,
++                     helper.generation));
++}
++
++void HelperSupervisor::CheckHealth(std::string name, uint64_t generation) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  Helper* helper = Find(name, generation);
++  if (!helper) {
++    return;
++  }
++  blocking_runner_->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&HelperSupervisor::ProbeOnBlockingSequence,
++                     helper->process.Duplicate(), helper->port),
++      base::BindOnce(&HelperSupervisor::OnHealthResult,
++                     weak_factory_.GetWeakPtr(), std::move(name),
++                     generation));
++}
++
++void HelperSupervisor::OnHealthResult(std::string name,
++                                      uint64_t generation,
++                                      ProbeResult result) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  Helper* helper = Find(name, generation);
++  if (!helper) {
++    return;
++  }
++  if (result.exited) {
++    HandleExit(*helper,
++               base::StrCat({"exited with code ",
++                             base::NumberToString(result.exit_code)}),
++               /*exited=*/true);
++    return;
++  }
++  const base::TimeDelta run_time = base::TimeTicks::Now() - helper->launched_at;
++  if (helper->state == HelperState::kStarting) {
++    if (result.port_open) {
++      SetState(*helper, HelperState::kRunning, std::string());
++      ScheduleHealthCheck(*helper, kHealthInterval);
++      HelperConnection connection;
++      connection.port = helper->port;
++      connection.token = helper->token;
++      // Last: the client may call Start() or Stop().
++      helper->on_connected.Run(std::move(connection));
++    } else if (run_time > helper->spec.startup_timeout) {
++      HandleExit(*helper, "port did not accept connections in time",
++                 /*exited=*/false);
++    } else {
++      ScheduleHealthCheck(*helper, kStartupPollInterval);
++    }
++    return;
++  }
++  if (helper->spec.transport == HelperTransport::kLoopbackHttp &&
++      !result.port_open) {
++    HandleExit(*helper, "port stopped accepting connections",
++               /*exited=*/false);
++    return;
++  }
++  if (run_time >= kStableRunTime) {
++    helper->consecutive_failures = 0;
++  }
++  ScheduleHealthCheck(*helper, kHealthInterval);
++}
++
++void HelperSupervisor::HandleExit(Helper& helper,
++                                  std::string reason,
++                                  bool exited) {
++  if (base::TimeTicks::Now() - helper.launched_at >= kStableRunTime) {
++    helper.consecutive_failures = 0;
++  }
++  ++helper.consecutive_failures;
++  const bool give_up =
++      helper.consecutive_failures >= helper.spec.max_consecutive_failures;
++  helper.exit_reason =
++      give_up ? base::StrCat({reason, "; gave up after ",
++                              base::NumberToString(helper.consecutive_failures),
++                              " failed runs"})
++              : std::move(reason);
++  if (exited) {
++    helper.process = base::Process();  // Already reaped; never signal it.
++  }
++  EndRun(helper, give_up ? AfterExit::kFail : AfterExit::kBackOff);
++}
++
++void HelperSupervisor::EndRun(Helper& helper, AfterExit after) {
++  helper.timer.Stop();
++  helper.generation = 0;
++  helper.lifeline.reset();
++  helper.port = 0;
++  helper.after_exit = after;
++  if (helper.stop_id != 0) {
++    return;  // Already stopping; `after` runs when it has exited.
++  }
++  if (!helper.process.IsValid() && !helper.launching) {
++    AfterProcessGone(helper);  // May erase `helper`.
++    return;
++  }
++  helper.stop_id = next_generation_++;
++  SetState(helper, HelperState::kStopping, helper.exit_reason);
++  if (helper.process.IsValid()) {
++    StartTerminate(helper);
++  }
++  // Else OnLaunched() terminates the process it gets.
++}
++
++void HelperSupervisor::StartTerminate(Helper& helper) {
++  // shortcut: a probe can reap a helper that exits just before this runs, so
++  // SIGTERM may hit a reused pid in that tiny window; track reaped pids if
++  // this ever matters.
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, BlockingTraits(),
++      base::BindOnce(&TerminateProcess, helper.process.Duplicate(),
++                     helper.spec.stop_grace, helper.spec.kill_after_grace),
++      base::BindOnce(&HelperSupervisor::OnTerminated,
++                     weak_factory_.GetWeakPtr(), helper.spec.name,
++                     helper.stop_id));
++}
++
++void HelperSupervisor::OnTerminated(std::string name,
++                                    uint64_t stop_id,
++                                    bool exited) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  Helper* helper = FindStop(name, stop_id);
++  if (!helper) {
++    return;
++  }
++  if (exited) {
++    AfterProcessGone(*helper);
++    return;
++  }
++  SetState(*helper, HelperState::kStuck,
++           base::StrCat({"still running ",
++                         base::NumberToString(
++                             helper->spec.stop_grace.InSeconds()),
++                         " s after SIGTERM; not killed (it may be unmounting). "
++                         "Waiting for it to exit."}));
++  WatchStuck(std::move(name), stop_id);
++}
++
++void HelperSupervisor::WatchStuck(std::string name, uint64_t stop_id) {
++  Helper* helper = FindStop(name, stop_id);
++  if (!helper) {
++    return;
++  }
++  helper->timer.Start(
++      FROM_HERE, kStuckPollInterval,
++      base::BindOnce(
++          [](base::WeakPtr<HelperSupervisor> self, std::string name,
++             uint64_t stop_id) {
++            if (!self) {
++              return;
++            }
++            Helper* helper = self->FindStop(name, stop_id);
++            if (!helper) {
++              return;
++            }
++            self->blocking_runner_->PostTaskAndReplyWithResult(
++                FROM_HERE,
++                base::BindOnce(&HelperSupervisor::ProbeOnBlockingSequence,
++                               helper->process.Duplicate(), uint16_t{0}),
++                base::BindOnce(&HelperSupervisor::OnStuckProbe, self,
++                               std::move(name), stop_id));
++          },
++          weak_factory_.GetWeakPtr(), std::move(name), stop_id));
++}
++
++void HelperSupervisor::OnStuckProbe(std::string name,
++                                    uint64_t stop_id,
++                                    ProbeResult result) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  Helper* helper = FindStop(name, stop_id);
++  if (!helper) {
++    return;
++  }
++  if (result.exited) {
++    AfterProcessGone(*helper);
++  } else {
++    WatchStuck(std::move(name), stop_id);
++  }
++}
++
++void HelperSupervisor::AfterProcessGone(Helper& helper) {
++  helper.stop_id = 0;
++  helper.process = base::Process();
++  switch (helper.after_exit) {
++    case AfterExit::kErase: {
++      const std::string name = helper.spec.name;
++      helpers_.erase(name);
++      return;
++    }
++    case AfterExit::kLaunch:
++      Launch(helper);
++      return;
++    case AfterExit::kFail:
++      SetState(helper, HelperState::kFailed, helper.exit_reason);
++      return;
++    case AfterExit::kBackOff: {
++      const base::TimeDelta delay = RestartDelay(helper.consecutive_failures);
++      SetState(helper, HelperState::kBackingOff,
++               base::StrCat({helper.exit_reason, "; restart in ",
++                             base::NumberToString(delay.InSeconds()), " s"}));
++      helper.timer.Start(FROM_HERE, delay,
++                         base::BindOnce(&HelperSupervisor::Relaunch,
++                                        weak_factory_.GetWeakPtr(),
++                                        helper.spec.name));
++      return;
++    }
++  }
++}
++
++void HelperSupervisor::Relaunch(std::string name) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  auto it = helpers_.find(name);
++  if (shut_down_ || it == helpers_.end() || it->second->stop_id != 0 ||
++      it->second->launching || it->second->process.IsValid()) {
++    return;
++  }
++  ++it->second->restarts;
++  Launch(*it->second);
++}
++
++void HelperSupervisor::SetState(Helper& helper,
++                                HelperState state,
++                                std::string reason) {
++  if (!reason.empty()) {
++    LOG(WARNING) << "Caracol helper " << helper.spec.name << " "
++                 << HelperStateName(state) << ": " << reason;
++  }
++  helper.state = state;
++  helper.reason = std::move(reason);
++  helper.since = base::Time::Now();
++}
++
++HelperSupervisor::Helper* HelperSupervisor::Find(const std::string& name,
++                                                 uint64_t generation) {
++  auto it = helpers_.find(name);
++  if (generation == 0 || it == helpers_.end() ||
++      it->second->generation != generation) {
++    return nullptr;
++  }
++  return it->second.get();
++}
++
++HelperSupervisor::Helper* HelperSupervisor::FindStop(const std::string& name,
++                                                     uint64_t stop_id) {
++  auto it = helpers_.find(name);
++  if (stop_id == 0 || it == helpers_.end() ||
++      it->second->stop_id != stop_id) {
++    return nullptr;
++  }
++  return it->second.get();
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/supervisor/helper_supervisor.h b/chrome/browser/caracol/supervisor/helper_supervisor.h
+new file mode 100644
+index 0000000000..dda4f9986d
+--- /dev/null
++++ b/chrome/browser/caracol/supervisor/helper_supervisor.h
+@@ -0,0 +1,220 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_SUPERVISOR_HELPER_SUPERVISOR_H_
++#define CHROME_BROWSER_CARACOL_SUPERVISOR_HELPER_SUPERVISOR_H_
++
++#include <cstdint>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/environment.h"
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/process/process.h"
++#include "base/sequence_checker.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++
++namespace caracol {
++
++// How the browser talks to a helper.
++enum class HelperTransport {
++  // The helper's stdin and stdout are pipes to the browser (TabFS helper).
++  kPipes,
++  // The helper serves HTTP on 127.0.0.1:{port} and checks {token}
++  // (`relate serve`, local model helper). Its stdin is a pipe that the browser
++  // never writes: EOF on stdin means "the browser is gone".
++  kLoopbackHttp,
++};
++
++enum class HelperState {
++  kStopped,     // Never started, or Stop() was called.
++  kStarting,    // Launched; waiting for the port to accept (kLoopbackHttp).
++  kRunning,     // Healthy. The client has its HelperConnection.
++  kBackingOff,  // Exited or unhealthy; restart is scheduled.
++  kFailed,      // Gave up: executable missing, or too many fast exits.
++  kStopping,    // SIGTERM sent; waiting for the exit. Nothing new launches.
++  kStuck,       // Still alive after stop_grace and !kill_after_grace: left
++                // alone (never SIGKILLed); checked every few seconds.
++};
++
++// Lower-case English name of `state`, for logs and chrome://caracol.
++std::string_view HelperStateName(HelperState state);
++
++// What to launch. At each launch "{port}" is replaced in `args` and in the
++// values of `env`; "{token}" only in `env` (argv is visible to `ps`). A spec
++// with "{token}" in `args` fails without a launch.
++struct HelperSpec {
++  HelperSpec();
++  HelperSpec(const HelperSpec&);
++  HelperSpec& operator=(const HelperSpec&);
++  ~HelperSpec();
++
++  std::string name;           // Unique key, e.g. "tabfs", "relate", "llm".
++  // Absolute. Usually HelperSupervisor::HelperPath().
++  base::FilePath executable;
++  std::vector<std::string> args;  // argv[1...].
++  base::EnvironmentMap env;       // Added to the browser's environment.
++  base::FilePath working_dir;     // Empty: the browser's working directory.
++  HelperTransport transport = HelperTransport::kPipes;
++  // Give up after this many consecutive fast exits (exit < kStableRunTime
++  // after launch). A run longer than kStableRunTime resets the count.
++  int max_consecutive_failures = 5;
++  // On stop: SIGTERM, then wait up to this long for the exit.
++  base::TimeDelta stop_grace = base::Seconds(2);
++  // After stop_grace: true = SIGKILL. false = never kill; the helper goes to
++  // kStuck and is watched until it exits; no new launch of this name happens
++  // before that. Use false for the TabFS helper: a killed FUSE-T helper
++  // leaves a mount that only root can remove. At browser shutdown the
++  // browser waits stop_grace and then leaves such a helper to its stdin EOF.
++  bool kill_after_grace = true;
++  // kLoopbackHttp: time allowed for the port to accept after launch. Raise it
++  // for a helper that loads a lot before it listens (relate on a big store).
++  base::TimeDelta startup_timeout = base::Seconds(20);
++};
++
++// Given to the client each time the helper becomes kRunning. After a restart
++// the client gets a new one; the old pipes then read EOF / fail to write.
++struct HelperConnection {
++  HelperConnection();
++  HelperConnection(HelperConnection&&);
++  HelperConnection& operator=(HelperConnection&&);
++  ~HelperConnection();
++
++  // kPipes only. Blocking files: use them on a MayBlock() sequence only.
++  base::File to_helper;    // Write end of the helper's stdin.
++  base::File from_helper;  // Read end of the helper's stdout.
++  // kLoopbackHttp only.
++  uint16_t port = 0;
++  std::string token;  // 32 random bytes, hex. Never log it.
++};
++
++struct HelperStatus {
++  std::string name;
++  HelperState state = HelperState::kStopped;
++  std::string reason;  // Human-readable, English. Empty when kRunning.
++  int restarts = 0;    // Launches after the first one.
++  base::ProcessId pid = base::kNullProcessId;
++  uint16_t port = 0;
++  base::Time since;  // When `state` was entered.
++};
++
++// Restart delay after `consecutive_failures` (1, 2, ...) fast exits:
++// 1 s, 2 s, 4 s, ... capped at 60 s. Pure; unit-tested.
++base::TimeDelta RestartDelay(int consecutive_failures);
++
++// Replaces "{port}" and "{token}" in `text`. Pure; unit-tested.
++// Args use ExpandPlaceholders(arg, port, "") after the "{token}" check.
++std::string ExpandPlaceholders(std::string_view text,
++                               uint16_t port,
++                               std::string_view token);
++
++// Browser-process service that runs the Caracol helper programs.
++// UI thread only. Process launch, waits, kills and port probes run on a
++// MayBlock() thread-pool sequence; nothing here blocks the UI thread.
++class HelperSupervisor {
++ public:
++  using ConnectedCallback = base::RepeatingCallback<void(HelperConnection)>;
++
++  // A helper that exits within this time after launch counts as a failure.
++  static constexpr base::TimeDelta kStableRunTime = base::Seconds(60);
++  // Interval of the liveness check (process alive; port accepts).
++  static constexpr base::TimeDelta kHealthInterval = base::Seconds(10);
++
++  // Null when kCaracol is off. Never null otherwise, also after Shutdown().
++  // Do not cache the pointer across tasks; call Get() each time.
++  static HelperSupervisor* Get();
++
++  // "<App>.app/Contents/Frameworks/<Product> Framework.framework/Versions/
++  // <version>/Helpers/<file_name>".
++  static base::FilePath HelperPath(std::string_view file_name);
++
++  HelperSupervisor(const HelperSupervisor&) = delete;
++  HelperSupervisor& operator=(const HelperSupervisor&) = delete;
++
++  // Launches `spec` and keeps it running. `on_connected` runs on the UI
++  // thread at each transition to kRunning. Replaces a helper of the same name:
++  // the new process starts only after the old one has exited. A missing
++  // executable gives kFailed with the path in the reason; the browser
++  // continues.
++  void Start(HelperSpec spec, ConnectedCallback on_connected);
++
++  // Terminates the helper (see stop_grace, kill_after_grace) and forgets it
++  // once it has exited.
++  void Stop(const std::string& name);
++
++  // The client saw the helper misbehave (bad frames, repeated connection
++  // errors). Kills it; the restart policy then applies.
++  void ReportUnhealthy(const std::string& name, const std::string& reason);
++
++  // All helpers started and not yet stopped and exited, in name order.
++  std::vector<HelperStatus> GetStatus() const;
++
++  // Called once at browser shutdown (ChromeBrowserMainExtraPartsCaracol::
++  // PostMainMessageLoopRun). Terminates every helper in parallel; browser
++  // exit waits up to the largest `stop_grace` (plus SIGKILL where allowed).
++  // A launch still in flight terminates its own process. After this, Start()
++  // is a no-op and Stop()/ReportUnhealthy() are harmless.
++  void Shutdown();
++
++ private:
++  struct Helper;
++  struct LaunchResult;
++  struct ProbeResult;
++  // What happens when the current process has exited.
++  enum class AfterExit { kFail, kBackOff, kLaunch, kErase };
++  friend class base::NoDestructor<HelperSupervisor>;
++
++  HelperSupervisor();
++  ~HelperSupervisor();
++
++  // Run on the thread pool (MayBlock).
++  static LaunchResult LaunchOnBlockingSequence(HelperSpec spec,
++                                               std::string token);
++  static ProbeResult ProbeOnBlockingSequence(base::Process process,
++                                             uint16_t port);
++
++  void Launch(Helper& helper);
++  void OnLaunched(std::string name, uint64_t generation, LaunchResult result);
++  void ScheduleHealthCheck(Helper& helper, base::TimeDelta delay);
++  void CheckHealth(std::string name, uint64_t generation);
++  void OnHealthResult(std::string name,
++                      uint64_t generation,
++                      ProbeResult result);
++  // The current run ended (`exited`: already reaped) or must end. Applies
++  // the restart policy once the process is gone.
++  void HandleExit(Helper& helper, std::string reason, bool exited);
++  // Ends the current run: drops its replies, sends SIGTERM if a process is
++  // alive or still launching, and runs `after` once it has exited.
++  void EndRun(Helper& helper, AfterExit after);
++  void StartTerminate(Helper& helper);
++  void OnTerminated(std::string name, uint64_t stop_id, bool exited);
++  void WatchStuck(std::string name, uint64_t stop_id);
++  void OnStuckProbe(std::string name, uint64_t stop_id, ProbeResult result);
++  // The process is gone: do `helper.after_exit`. May erase `helper`.
++  void AfterProcessGone(Helper& helper);
++  void Relaunch(std::string name);
++  void SetState(Helper& helper, HelperState state, std::string reason);
++  // The helper `name` if its current launch is `generation`, else null.
++  Helper* Find(const std::string& name, uint64_t generation);
++  Helper* FindStop(const std::string& name, uint64_t stop_id);
++
++  SEQUENCE_CHECKER(sequence_checker_);
++  const scoped_refptr<base::SequencedTaskRunner> blocking_runner_;
++  std::map<std::string, std::unique_ptr<Helper>> helpers_;
++  uint64_t next_generation_ = 1;
++  bool shut_down_ = false;
++  base::WeakPtrFactory<HelperSupervisor> weak_factory_{this};
++};
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_SUPERVISOR_HELPER_SUPERVISOR_H_
+diff --git a/chrome/browser/caracol/supervisor/helper_supervisor_unittest.cc b/chrome/browser/caracol/supervisor/helper_supervisor_unittest.cc
+new file mode 100644
+index 0000000000..696a4bf6c9
+--- /dev/null
++++ b/chrome/browser/caracol/supervisor/helper_supervisor_unittest.cc
+@@ -0,0 +1,210 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
++
++#include <signal.h>
++
++#include <optional>
++
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/callback_helpers.h"
++#include "base/test/run_until.h"
++#include "base/test/scoped_feature_list.h"
++#include "base/test/task_environment.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/caracol/caracol_features.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace caracol {
++namespace {
++
++TEST(CaracolHelperSupervisorTest, RestartDelayDoublesUpToOneMinute) {
++  EXPECT_EQ(RestartDelay(0), base::Seconds(1));
++  EXPECT_EQ(RestartDelay(1), base::Seconds(1));
++  EXPECT_EQ(RestartDelay(2), base::Seconds(2));
++  EXPECT_EQ(RestartDelay(3), base::Seconds(4));
++  EXPECT_EQ(RestartDelay(6), base::Seconds(32));
++  EXPECT_EQ(RestartDelay(7), base::Seconds(60));
++  EXPECT_EQ(RestartDelay(100), base::Seconds(60));
++}
++
++TEST(CaracolHelperSupervisorTest, ExpandPlaceholders) {
++  EXPECT_EQ(ExpandPlaceholders("--http {port}", 4242, "t0k"), "--http 4242");
++  EXPECT_EQ(ExpandPlaceholders("caracol:{token}", 1, "abc"), "caracol:abc");
++  EXPECT_EQ(ExpandPlaceholders("{port}/{port}:{token}", 80, "x"), "80/80:x");
++  EXPECT_EQ(ExpandPlaceholders("plain", 80, "x"), "plain");
++  EXPECT_EQ(ExpandPlaceholders("{tok}{port", 80, "x"), "{tok}{port");
++  // A token never re-expands.
++  EXPECT_EQ(ExpandPlaceholders("{token}", 7, "{port}"), "{port}");
++}
++
++TEST(CaracolHelperSupervisorTest, StateNames) {
++  EXPECT_EQ(HelperStateName(HelperState::kStopped), "stopped");
++  EXPECT_EQ(HelperStateName(HelperState::kStarting), "starting");
++  EXPECT_EQ(HelperStateName(HelperState::kRunning), "running");
++  EXPECT_EQ(HelperStateName(HelperState::kBackingOff), "backing off");
++  EXPECT_EQ(HelperStateName(HelperState::kFailed), "failed");
++  EXPECT_EQ(HelperStateName(HelperState::kStopping), "stopping");
++  EXPECT_EQ(HelperStateName(HelperState::kStuck), "stuck");
++}
++
++// Real processes (/bin/sh) through the singleton. The singleton keeps the
++// task runners of the first TaskEnvironment, so all process cases run in ONE
++// test. Never calls Shutdown().
++class CaracolHelperSupervisorProcessTest : public testing::Test {
++ protected:
++  CaracolHelperSupervisorProcessTest() {
++    features_.InitAndEnableFeature(kCaracol);
++    CHECK(temp_dir_.CreateUniqueTempDir());
++  }
++
++  // `script` with a SIGTERM trap, then "ready" is touched. Signalling before
++  // the shell has run `trap` kills it at once (default action), so tests that
++  // rely on the trap must WaitReady() first.
++  HelperSpec TrapSpec(std::string name,
++                      std::string trap,
++                      base::FilePath* ready) {
++    *ready = temp_dir_.GetPath().AppendASCII(name + ".ready");
++    return ShellSpec(std::move(name),
++                     "trap '" + trap +
++                         "' TERM; touch \"$0\"; while :; do sleep 0.1; done",
++                     ready->value());
++  }
++
++  static bool WaitReady(const base::FilePath& ready) {
++    // RunUntil() checks only when this thread wakes; a new file wakes
++    // nothing, so a timer does.
++    base::RepeatingTimer wake;
++    wake.Start(FROM_HERE, base::Milliseconds(50), base::DoNothing());
++    return base::test::RunUntil([&] { return base::PathExists(ready); });
++  }
++
++  static HelperSpec ShellSpec(std::string name,
++                              std::string script,
++                              std::string arg0 = "sh") {
++    HelperSpec spec;
++    spec.name = std::move(name);
++    spec.executable = base::FilePath("/bin/sh");
++    spec.args = {"-c", std::move(script), std::move(arg0)};
++    return spec;
++  }
++
++  static std::optional<HelperStatus> StatusOf(const std::string& name) {
++    for (HelperStatus& status : HelperSupervisor::Get()->GetStatus()) {
++      if (status.name == name) {
++        return status;
++      }
++    }
++    return std::nullopt;
++  }
++
++  static bool IsAlive(base::ProcessId pid) { return kill(pid, 0) == 0; }
++
++  void NoKillWaitsForExit();
++  void KillsAfterGrace();
++  void RestartWaitsForOldProcess();
++  void TokenInArgsFails();
++
++  base::test::TaskEnvironment task_environment_;
++  base::test::ScopedFeatureList features_;
++  base::ScopedTempDir temp_dir_;
++};
++
++// T1-S1: with kill_after_grace = false the helper is never SIGKILLed.
++void CaracolHelperSupervisorProcessTest::NoKillWaitsForExit() {
++  base::FilePath ready;
++  HelperSpec spec = TrapSpec("no-kill", "sleep 3; exit 0", &ready);
++  spec.stop_grace = base::Milliseconds(500);
++  spec.kill_after_grace = false;
++  HelperSupervisor* supervisor = HelperSupervisor::Get();
++  supervisor->Start(std::move(spec), base::DoNothing());
++  ASSERT_TRUE(base::test::RunUntil([] {
++    auto status = StatusOf("no-kill");
++    return status && status->state == HelperState::kRunning;
++  }));
++  ASSERT_TRUE(WaitReady(ready));
++  const base::ProcessId pid = StatusOf("no-kill")->pid;
++  supervisor->Stop("no-kill");
++  ASSERT_TRUE(base::test::RunUntil([] {
++    auto status = StatusOf("no-kill");
++    return status && status->state == HelperState::kStuck;
++  }));
++  EXPECT_TRUE(IsAlive(pid));  // Past the grace and not killed.
++  ASSERT_TRUE(base::test::RunUntil([] { return !StatusOf("no-kill"); }));
++  EXPECT_FALSE(IsAlive(pid));
++}
++
++// Default spec: SIGKILL after the grace.
++void CaracolHelperSupervisorProcessTest::KillsAfterGrace() {
++  base::FilePath ready;
++  HelperSpec spec = TrapSpec("kill", "", &ready);
++  spec.stop_grace = base::Milliseconds(500);
++  HelperSupervisor* supervisor = HelperSupervisor::Get();
++  supervisor->Start(std::move(spec), base::DoNothing());
++  ASSERT_TRUE(base::test::RunUntil([] {
++    auto status = StatusOf("kill");
++    return status && status->state == HelperState::kRunning;
++  }));
++  ASSERT_TRUE(WaitReady(ready));
++  const base::ProcessId pid = StatusOf("kill")->pid;
++  supervisor->Stop("kill");
++  ASSERT_TRUE(base::test::RunUntil([] { return !StatusOf("kill"); }));
++  EXPECT_FALSE(IsAlive(pid));
++}
++
++// T1-S2: a restart launches the new process only after the old one exited.
++void CaracolHelperSupervisorProcessTest::RestartWaitsForOldProcess() {
++  base::FilePath ready;
++  HelperSpec spec = TrapSpec("slow-exit", "sleep 2; exit 0", &ready);
++  spec.stop_grace = base::Seconds(10);
++  spec.kill_after_grace = false;
++  HelperSupervisor* supervisor = HelperSupervisor::Get();
++  supervisor->Start(std::move(spec), base::DoNothing());
++  ASSERT_TRUE(base::test::RunUntil([] {
++    auto status = StatusOf("slow-exit");
++    return status && status->state == HelperState::kRunning;
++  }));
++  ASSERT_TRUE(WaitReady(ready));
++  const base::ProcessId old_pid = StatusOf("slow-exit")->pid;
++  supervisor->ReportUnhealthy("slow-exit", "test");
++  EXPECT_EQ(StatusOf("slow-exit")->state, HelperState::kStopping);
++  bool overlapped = false;
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    auto status = StatusOf("slow-exit");
++    if (status && status->state == HelperState::kRunning &&
++        status->pid != old_pid) {
++      overlapped = IsAlive(old_pid);
++      return true;
++    }
++    return false;
++  }));
++  EXPECT_FALSE(overlapped);
++  supervisor->Stop("slow-exit");
++  ASSERT_TRUE(base::test::RunUntil([] { return !StatusOf("slow-exit"); }));
++}
++
++// T1-S4: {token} in args fails without a launch.
++void CaracolHelperSupervisorProcessTest::TokenInArgsFails() {
++  HelperSpec spec = ShellSpec("token", "exit 0");
++  spec.transport = HelperTransport::kLoopbackHttp;
++  spec.args.push_back("--auth={token}");
++  HelperSupervisor::Get()->Start(std::move(spec), base::DoNothing());
++  ASSERT_TRUE(base::test::RunUntil([] {
++    auto status = StatusOf("token");
++    return status && status->state == HelperState::kFailed;
++  }));
++  EXPECT_EQ(StatusOf("token")->pid, base::kNullProcessId);
++  HelperSupervisor::Get()->Stop("token");
++}
++
++TEST_F(CaracolHelperSupervisorProcessTest, Processes) {
++  NoKillWaitsForExit();
++  KillsAfterGrace();
++  RestartWaitsForOldProcess();
++  TokenInArgsFails();
++}
++
++}  // namespace
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/BUILD.gn b/chrome/browser/caracol/ui/BUILD.gn
+new file mode 100644
+index 0000000000..0849be47c3
+--- /dev/null
++++ b/chrome/browser/caracol/ui/BUILD.gn
+@@ -0,0 +1,55 @@
++# Copyright 2026 The Caracol Authors
++# SPDX-License-Identifier: AGPL-3.0-or-later
++
++# Input validation of chrome://caracol: pure, so caracol_unittests can link it.
++source_set("settings_input") {
++  sources = [
++    "settings_input.cc",
++    "settings_input.h",
++  ]
++  public_deps = [
++    "//base",
++    "//chrome/browser/caracol/intelligence:wire",
++  ]
++  deps = [
++    "//chrome/browser/caracol:features",
++    "//chrome/browser/caracol/tabfs",
++  ]
++}
++
++source_set("ui") {
++  sources = [
++    "caracol_page.cc",
++    "caracol_page.h",
++    "caracol_settings_handler.cc",
++    "caracol_settings_handler.h",
++    "caracol_ui.cc",
++    "caracol_ui.h",
++  ]
++  public_deps = [ "//content/public/browser" ]
++  deps = [
++    ":settings_input",
++    "//base",
++    "//chrome/app/theme:chrome_unscaled_resources",
++    "//chrome/browser/caracol:common",
++    "//chrome/browser/caracol/intelligence",
++    "//chrome/browser/caracol/memory",
++    "//chrome/browser/caracol/supervisor",
++    "//chrome/browser/caracol/tabfs:impl",
++    "//chrome/browser/profiles:profile",
++    "//components/prefs",
++    "//content/public/common",
++    "//ui/base",
++  ]
++}
++
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "settings_input_unittest.cc" ]
++  deps = [
++    ":settings_input",
++    "//base",
++    "//chrome/browser/caracol:features",
++    "//testing/gtest",
++  ]
++}
+diff --git a/chrome/browser/caracol/ui/caracol_page.cc b/chrome/browser/caracol/ui/caracol_page.cc
+new file mode 100644
+index 0000000000..6ef9156adc
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_page.cc
+@@ -0,0 +1,617 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/caracol_page.h"
++
++namespace caracol {
++
++const char kCaracolPageHtml[] = R"CARACOL(<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<title>Caracol</title>
++<link rel="stylesheet" href="caracol.css">
++<script type="module" src="caracol.js"></script>
++</head>
++<body>
++<h1><img src="logo.png" alt="" width="64" height="64"> Caracol</h1>
++<p id="message" role="status" aria-live="polite"></p>
++<section id="tabfs"><h2>TabFS</h2><div class="form"></div>
++  <table class="status"></table></section>
++<section id="intelligence"><h2>Intelligence</h2><div class="form"></div>
++  <table class="status"></table></section>
++<section id="memory"><h2>Memory</h2><div class="form"></div>
++  <table class="status"></table></section>
++<section id="helpers"><h2>Helpers</h2><table class="status"></table></section>
++<div id="other"></div>
++</body>
++</html>
++)CARACOL";
++
++const char kCaracolPageCss[] = R"CARACOL(
++body { font: 13px system-ui, sans-serif; margin: 24px; max-width: 960px; }
++h1 { font-size: 22px; display: flex; align-items: center; gap: 12px; }
++h2 { font-size: 16px; margin-top: 28px; border-bottom: 1px solid #ccc; }
++h3 { font-size: 14px; margin: 16px 0 6px; }
++label { display: block; margin: 6px 0; }
++input[type=text], input[type=password], input[type=url], textarea, select {
++  font: inherit; padding: 3px 5px; }
++input[type=text], input[type=password], input[type=url] { width: 320px; }
++textarea { width: 420px; height: 90px; }
++button { font: inherit; margin: 2px 4px 2px 0; }
++table { border-collapse: collapse; margin: 8px 0; }
++th, td { text-align: left; padding: 3px 10px 3px 0; vertical-align: top; }
++td.note, .note { color: #555; }
++.warning { color: #9a3b00; max-width: 640px; }
++.error { color: #b00020; }
++.ok { color: #1b6e20; }
++.result { margin: 8px 0; }
++.result .url { color: #555; word-break: break-all; }
++#message { min-height: 1.2em; }
++)CARACOL";
++
++// DOM is written with textContent / Text nodes only; no HTML from data.
++const char kCaracolPageJs[] = R"CARACOL(
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++
++function el(tag, props = {}, ...children) {
++  const node = document.createElement(tag);
++  for (const [key, value] of Object.entries(props)) {
++    if (key.startsWith('on')) {
++      node.addEventListener(key.slice(2), value);
++    } else if (key === 'list' || key === 'for') {
++      node.setAttribute(key, value);
++    } else {
++      node[key] = value;
++    }
++  }
++  node.append(...children.filter(c => c !== null && c !== undefined));
++  return node;
++}
++
++function show(value) {
++  if (value === null || value === undefined) return '';
++  return typeof value === 'object' ? JSON.stringify(value) : String(value);
++}
++
++function say(text, isError) {
++  const message = document.getElementById('message');
++  message.textContent = text;
++  message.className = isError ? 'error' : 'ok';
++}
++
++// Runs a browser call; shows its error text; reloads the forms on success.
++async function act(message, args, done) {
++  try {
++    const result = await sendWithPromise(message, ...args);
++    if (done) say(done, false);
++    await load();
++    return result;
++  } catch (error) {
++    say(String(error), true);
++    return undefined;
++  }
++}
++
++function fillTable(table, rows) {
++  table.replaceChildren();
++  for (const [label, value] of rows) {
++    table.append(el('tr', {}, el('th', {textContent: label}),
++                    el('td', {textContent: show(value)})));
++  }
++}
++
++function sectionRows(state, id) {
++  const section = state.sections[id];
++  return section ? Object.entries(section.rows) : [];
++}
++
++// ------------------------------------------------------------------ TabFS
++
++function renderTabFs(state) {
++  const tabfs = state.tabfs;
++  const mode = el('select', {
++    onchange: e => {
++      if (e.target.value === 'read_write' &&
++          !confirm('Read and write lets any program that can write to the ' +
++                   'mount open, close and navigate your tabs and windows. ' +
++                   'Turn it on?')) {
++        load();
++        return;
++      }
++      act('caracolSetTabFsMode', [e.target.value], 'Saved.');
++    },
++  });
++  for (const [value, label] of [['off', 'Off'], ['read_only', 'Read only'],
++                                ['read_write', 'Read and write']]) {
++    mode.append(el('option', {value, textContent: label,
++                              selected: tabfs.mode === value}));
++  }
++  const scripts = el('input', {
++    type: 'checkbox', checked: tabfs.allow_scripts,
++    onchange: e => {
++      if (e.target.checked &&
++          !confirm('Allow scripts lets any program that can write to the ' +
++                   'mount run code inside your open pages, with your ' +
++                   'logins. Turn it on?')) {
++        e.target.checked = false;
++        return;
++      }
++      act('caracolSetTabFsAllowScripts', [e.target.checked], 'Saved.');
++    },
++  });
++  document.querySelector('#tabfs .form').replaceChildren(
++      el('label', {}, 'Mode: ', mode),
++      renderBackends(tabfs),
++      el('p', {className: 'note'},
++         'Path: ' + (tabfs.path || '(not available)')),
++      el('label', {}, scripts, ' Allow scripts'),
++      el('p', {className: 'warning'},
++         'Warning: with this on, any program that can write to the mount ' +
++         'can run code inside your open pages, with your logins. Turn it on ' +
++         'only for tools you trust, and only while you need it.'));
++}
++
++const BACKEND_LABELS = {
++  'fileprovider': 'File Provider', 'fuse-t': 'FUSE-T', 'macfuse': 'macFUSE',
++};
++const FUSE_WARNING = 'Caused system resets on this Mac; not recommended';
++
++// One radio for each backend; an unavailable one is disabled with its reason.
++function renderBackends(tabfs) {
++  const group = el('fieldset', {}, el('legend', {textContent: 'Backend'}));
++  for (const backend of tabfs.backends || []) {
++    const fuse = backend.id !== 'fileprovider';
++    const radio = el('input', {
++      type: 'radio', name: 'tabfs-backend', value: backend.id,
++      checked: tabfs.backend === backend.id, disabled: !backend.available,
++      onchange: e => {
++        if (fuse && !confirm(BACKEND_LABELS[backend.id] + ': ' + FUSE_WARNING +
++                             '. Use it anyway?')) {
++          load();
++          return;
++        }
++        act('caracolSetTabFsBackend', [e.target.value], 'Saved.');
++      },
++    });
++    group.append(el('label', {}, radio,
++        ' ' + (BACKEND_LABELS[backend.id] || backend.id),
++        fuse ? null : ' (default)',
++        fuse ? el('span', {className: 'warning',
++                           textContent: ' ' + FUSE_WARNING}) : null,
++        backend.available ? null : el('span', {className: 'note',
++            textContent: ' (' + backend.reason + ')'})));
++  }
++  return group;
++}
++
++// ----------------------------------------------------------- Intelligence
++
++function profileOptions(select, profiles, selected) {
++  select.replaceChildren();
++  for (const profile of profiles) {
++    select.append(el('option', {value: profile.id, textContent: profile.name,
++                                selected: profile.id === selected}));
++  }
++}
++
++function customForm() {
++  const id = el('input', {type: 'hidden'});
++  const name = el('input', {type: 'text', placeholder: 'My endpoint'});
++  const baseUrl = el('input', {type: 'url',
++                               placeholder: 'https://example.com/v1'});
++  const format = el('select', {},
++      el('option', {value: 'openai', textContent: 'OpenAI style'}),
++      el('option', {value: 'anthropic', textContent: 'Anthropic style'}));
++  const model = el('input', {type: 'text', placeholder: 'model id'});
++  const key = el('input', {type: 'password', autocomplete: 'off',
++                           placeholder: 'API key (empty: keep / none)'});
++  const fill = (values) => {
++    id.value = values.id || '';
++    name.value = values.name || '';
++    baseUrl.value = values.base_url || '';
++    format.value = values.wire_format || 'openai';
++    model.value = values.model || '';
++    key.value = '';
++  };
++  const save = async () => {
++    const saved = await act('caracolSaveProvider', [{
++      id: id.value, name: name.value, base_url: baseUrl.value,
++      wire_format: format.value, model: model.value,
++    }], 'Profile saved.');
++    if (saved !== undefined && key.value) {
++      await act('caracolSetApiKey', [saved.id, key.value],
++                'Profile and key saved.');
++    } else if (saved !== undefined && saved.key_dropped) {
++      say('The endpoint changed, so its key was removed. Enter the key again.',
++          true);
++    }
++    key.value = '';
++  };
++  const form = el('div', {},
++      el('h3', {textContent: 'Add or edit a custom endpoint'}),
++      el('button', {
++        textContent: 'Preset: Ollama on this Mac',
++        onclick: () => fill({name: 'Ollama on this Mac',
++                             base_url: 'http://127.0.0.1:11434/v1',
++                             wire_format: 'openai'}),
++      }),
++      id,
++      el('label', {}, 'Name: ', name),
++      el('label', {}, 'Base URL: ', baseUrl),
++      el('label', {}, 'Wire format: ', format),
++      el('label', {}, 'Model: ', model),
++      el('label', {}, 'API key: ', key),
++      el('button', {textContent: 'Save', onclick: save}),
++      el('button', {textContent: 'Clear', onclick: () => fill({})}));
++  return {form, fill};
++}
++
++function removeKeyButton(profile) {
++  return el('button', {
++    textContent: 'Remove key',
++    onclick: () => confirm(`Remove the API key of ${profile.name}?`) &&
++        act('caracolRemoveApiKey', [profile.id], 'Key removed.'),
++  });
++}
++
++function testButton(profile, output) {
++  return el('button', {
++    textContent: 'Test connection',
++    onclick: async () => {
++      output.textContent = 'Testing…';
++      output.className = 'note';
++      try {
++        const r = await sendWithPromise('caracolTestConnection', profile.id);
++        output.textContent = r.ok ?
++            `OK: ${r.model} (${r.latency_ms} ms)` +
++                (r.embed_dimension ?
++                     `, tested as embedder, ${r.embed_dimension} dimensions` :
++                     '') :
++            `Failed: ${r.message}`;
++        output.className = r.ok ? 'ok' : 'error';
++      } catch (error) {
++        output.textContent = String(error);
++        output.className = 'error';
++      }
++    },
++  });
++}
++
++// ----------------------------------------------------------- Local models
++
++let localDownloading = false;
++
++function megabytes(bytes) {
++  return `${Math.round(bytes / 1048576)} MB`;
++}
++
++async function refreshLocalModels() {
++  const box = document.getElementById('local-models');
++  if (!box) return;
++  let models;
++  try {
++    models = await sendWithPromise('caracolGetLocalModels');
++  } catch (error) {
++    localDownloading = false;
++    box.replaceChildren(
++        el('p', {className: 'note', textContent: String(error)}),
++        el('button', {textContent: 'Refresh', onclick: refreshLocalModels}));
++    return;
++  }
++  localDownloading = models.some(m => m.download === 'running');
++  const table = el('table', {},
++      el('tr', {}, ...['Model', 'Kind', 'Size', 'State', 'Licence', '']
++                         .map(t => el('th', {textContent: t}))));
++  for (const m of models) {
++    let state = m.present ? (m.loaded ? 'on disk, loaded' : 'on disk') :
++                            'not downloaded';
++    if (m.download === 'running') {
++      state = `downloading ${megabytes(m.bytes_downloaded)} of ` +
++              megabytes(m.size);
++    } else if (m.download === 'failed') {
++      state = `download failed: ${m.error}`;
++    }
++    const action = !m.present && m.download !== 'running' ?
++        el('button', {
++          textContent: 'Download',
++          onclick: () => confirm(`${m.name} is under the ${m.license}. ` +
++                                 `Download ${megabytes(m.size)}?`) &&
++              act('caracolDownloadLocalModel', [m.name], 'Download started.')
++                  .then(refreshLocalModels),
++        }) :
++        null;
++    table.append(el('tr', {},
++        el('td', {textContent: m.name}), el('td', {textContent: m.kind}),
++        el('td', {textContent: megabytes(m.size)}),
++        el('td', {textContent: state}), el('td', {textContent: m.license}),
++        el('td', {}, action)));
++  }
++  box.replaceChildren(table, el('button', {textContent: 'Refresh',
++                                           onclick: refreshLocalModels}));
++}
++
++function renderIntelligence(state) {
++  const intel = state.intelligence;
++  const profiles = intel.profiles;
++  const custom = customForm();
++  const enabled = el('input', {
++    type: 'checkbox', checked: intel.enabled,
++    onchange: e => act('caracolSetIntelligenceEnabled', [e.target.checked],
++                       'Saved.'),
++  });
++
++  // The official Anthropic profile: key and model only.
++  const anthropic = profiles.find(p => p.id === 'anthropic');
++  let official = null;
++  if (anthropic) {
++    const key = el('input', {type: 'password', autocomplete: 'off',
++                             placeholder: 'sk-ant-…'});
++    const model = el('input', {type: 'text', value: anthropic.model,
++                               list: 'anthropic-models'});
++    const models = el('datalist', {id: 'anthropic-models'});
++    const output = el('span', {className: 'note'});
++    official = el('div', {},
++        el('h3', {textContent: 'Anthropic (official)'}),
++        el('p', {className: 'note'},
++           anthropic.has_key ? 'Key set. ' : 'Key not set.',
++           anthropic.has_key ? removeKeyButton(anthropic) : null),
++        el('label', {}, 'API key: ', key,
++           el('button', {
++             textContent: 'Save key',
++             onclick: async () => {
++               await act('caracolSetApiKey', ['anthropic', key.value],
++                         'Key saved.');
++               key.value = '';
++             },
++           })),
++        el('label', {}, 'Model: ', model, models,
++           el('button', {
++             textContent: 'List models',
++             onclick: async () => {
++               try {
++                 const list =
++                     await sendWithPromise('caracolListModels', 'anthropic');
++                 models.replaceChildren(
++                     ...list.map(m => el('option', {value: m})));
++                 output.textContent = `${list.length} models.`;
++                 output.className = 'note';
++               } catch (error) {
++                 output.textContent = String(error);
++                 output.className = 'error';
++               }
++             },
++           }),
++           el('button', {
++             textContent: 'Save model',
++             onclick: () => act('caracolSaveProvider', [{
++               id: 'anthropic', name: anthropic.name,
++               base_url: anthropic.base_url, wire_format: 'anthropic',
++               model: model.value,
++             }], 'Model saved.'),
++           })),
++        output);
++  }
++
++  const table = el('table', {},
++      el('tr', {}, ...['Name', 'Format', 'Base URL', 'Model', 'Key', '']
++                         .map(t => el('th', {textContent: t}))));
++  for (const profile of profiles) {
++    const output = el('span');
++    const actions = el('td', {}, testButton(profile, output));
++    if (!profile.builtin && profile.has_key) {
++      actions.append(removeKeyButton(profile));
++    }
++    if (!profile.builtin) {
++      actions.append(
++          el('button', {textContent: 'Edit',
++                        onclick: () => custom.fill(profile)}),
++          el('button', {
++            textContent: 'Remove',
++            onclick: () => confirm(`Remove ${profile.name}?`) &&
++                act('caracolRemoveProvider', [profile.id], 'Removed.'),
++          }));
++    }
++    actions.append(el('br'), output);
++    table.append(el('tr', {},
++        el('td', {textContent: profile.name}),
++        el('td', {textContent: profile.wire_format}),
++        el('td', {textContent: (profile.base_url || '(set at run time)') +
++                               (profile.loopback ? '' : ' (off this Mac)')}),
++        el('td', {textContent: profile.model || '(not set)'}),
++        el('td', {textContent: profile.has_key ? 'set' : 'not set'}),
++        actions));
++  }
++
++  const chat = el('select', {
++    onchange: e => act('caracolSetChatProvider', [e.target.value], 'Saved.'),
++  });
++  profileOptions(chat, profiles, intel.chat_profile);
++  const embed = el('select', {
++    onchange: e => act('caracolSetEmbedProvider', [e.target.value], 'Saved.'),
++  });
++  profileOptions(embed, profiles.filter(p => p.wire_format === 'openai'),
++                 intel.embed_profile);
++
++  document.querySelector('#intelligence .form').replaceChildren(...[
++      el('label', {}, enabled, ' Enable intelligence'),
++      official,
++      el('h3', {textContent: 'Profiles'}),
++      table,
++      el('label', {}, 'Chat profile: ', chat),
++      el('label', {}, 'Embedding profile (OpenAI style only): ', embed),
++      el('p', {className: 'note', textContent:
++          'Memory stores the first 256 dimensions of each embedding. Models ' +
++          'not trained for this (most OpenAI-style models other than ' +
++          'text-embedding-3-*, EmbeddingGemma, nomic-embed-text v1.5) give ' +
++          'poorer memory search.'}),
++      el('h3', {textContent: 'Local models (on this Mac)'}),
++      el('div', {id: 'local-models'},
++         el('button', {textContent: 'Show local models',
++                       onclick: refreshLocalModels})),
++      custom.form].filter(Boolean));
++}
++
++// ----------------------------------------------------------------- Memory
++
++const RANGES = [['Any time', 0], ['Last day', 1], ['Last week', 7],
++                ['Last month', 30], ['Last year', 365]];
++
++function renderMemory(state) {
++  const memory = state.memory;
++  const enabled = el('input', {
++    type: 'checkbox', checked: memory.enabled,
++    onchange: e => act('caracolSetMemoryEnabled', [e.target.checked],
++                       'Saved.'),
++  });
++  const paused = el('input', {
++    type: 'checkbox', checked: memory.paused,
++    onchange: e => act('caracolSetMemoryPaused', [e.target.checked],
++                       'Saved.'),
++  });
++  const denylist = el('textarea', {value: memory.denylist.join('\n')});
++  const site = el('input', {type: 'text', placeholder: 'example.com'});
++  const from = el('input', {type: 'datetime-local'});
++  const to = el('input', {type: 'datetime-local'});
++  const query = el('input', {type: 'text',
++                             placeholder: 'What was that page about…'});
++  const range = el('select', {}, ...RANGES.map(
++      ([label, days]) => el('option', {value: days, textContent: label})));
++  const results = el('div');
++
++  const search = async () => {
++    const days = Number(range.value);
++    const since = days ? Date.now() - days * 86400000 : null;
++    results.replaceChildren(el('p', {className: 'note',
++                                     textContent: 'Searching…'}));
++    try {
++      const found = await sendWithPromise('caracolSearchMemory', query.value,
++                                          since, null);
++      results.replaceChildren(...(found.length ? found.map(renderResult) :
++          [el('p', {className: 'note', textContent: 'Nothing found.'})]));
++    } catch (error) {
++      results.replaceChildren(el('p', {className: 'error',
++                                       textContent: String(error)}));
++    }
++  };
++
++  // Re-embedding on a paid (non-loopback) embedder waits for the owner.
++  const reembed = String((state.sections.memory?.rows || {})['Re-embedding'] ||
++                         '');
++  const reembedButton = reembed.startsWith('embedder changed:') ?
++      el('p', {}, el('span', {className: 'warning', textContent: reembed}),
++         ' ',
++         el('button', {
++           textContent: 'Re-embed',
++           onclick: () => confirm('Re-embed all stored pages with the new ' +
++                                  'embedder? This may cost money.') &&
++               act('caracolStartReembed', [], 'Re-embedding started.'),
++         })) :
++      null;
++
++  document.querySelector('#memory .form').replaceChildren(...[
++      el('label', {}, enabled, ' Remember the pages I visit'),
++      reembedButton,
++      el('label', {}, paused, ' Paused (search still works)'),
++      el('h3', {textContent: 'Never remember these sites'}),
++      el('p', {className: 'note',
++               textContent: 'One host per line; subdomains are included.'}),
++      denylist, el('br'),
++      el('button', {
++        textContent: 'Save list',
++        onclick: () => act('caracolSetDenylist',
++                           [denylist.value.split('\n').map(s => s.trim())
++                                .filter(s => s)], 'List saved.'),
++      }),
++      el('h3', {textContent: 'Forget'}),
++      el('label', {}, 'Site: ', site,
++         el('button', {
++           textContent: 'Forget this site',
++           onclick: () => site.value &&
++               confirm(`Forget everything from ${site.value}?`) &&
++               act('caracolForgetSite', [site.value], 'Forgotten.'),
++         })),
++      el('label', {}, 'From ', from, ' to ', to,
++         el('button', {
++           textContent: 'Forget this time range',
++           onclick: () => from.value && to.value &&
++               confirm('Forget every page seen in this time range?') &&
++               act('caracolForgetRange',
++                   [new Date(from.value).getTime(),
++                    new Date(to.value).getTime()], 'Forgotten.'),
++         })),
++      el('h3', {textContent: 'Search'}),
++      el('label', {}, query, ' ', range,
++         el('button', {textContent: 'Search', onclick: search})),
++      results].filter(Boolean));
++}
++
++function renderResult(result) {
++  const safe = /^https?:\/\//i.test(result.url);
++  const title = result.title || result.url;
++  return el('div', {className: 'result'},
++      safe ? el('a', {href: result.url, target: '_blank', rel: 'noopener',
++                      textContent: title}) :
++             el('span', {textContent: title}),
++      el('div', {className: 'url', textContent: result.url}),
++      el('div', {className: 'note', textContent:
++          'Last seen ' + new Date(result.last_seen).toLocaleString() +
++          `, ${result.visits} visit(s)`}),
++      result.snippet ? el('div', {textContent: result.snippet}) : null);
++}
++
++// ----------------------------------------------------------------- Status
++
++function renderStatus(state) {
++  fillTable(document.querySelector('#tabfs .status'),
++            sectionRows(state, 'tabfs'));
++  fillTable(document.querySelector('#intelligence .status'),
++            sectionRows(state, 'intelligence'));
++  fillTable(document.querySelector('#memory .status'),
++            sectionRows(state, 'memory'));
++
++  const helpers = document.querySelector('#helpers .status');
++  helpers.replaceChildren(el('tr', {}, ...['Helper', 'State', 'Reason',
++      'Restarts', 'PID', 'Port', 'Since']
++          .map(t => el('th', {textContent: t}))));
++  if (state.helpers.length === 0) {
++    helpers.append(el('tr', {}, el('td', {textContent: 'No helper started.'})));
++  }
++  for (const h of state.helpers) {
++    helpers.append(el('tr', {}, ...[h.name, h.state, h.reason, h.restarts,
++        h.pid || '', h.port || '', `${h.age_s} s ago`]
++            .map(v => el('td', {textContent: show(v)}))));
++  }
++
++  const other = document.getElementById('other');
++  other.replaceChildren();
++  for (const [id, section] of Object.entries(state.sections)) {
++    if (['tabfs', 'intelligence', 'memory'].includes(id)) continue;
++    const table = el('table');
++    fillTable(table, Object.entries(section.rows));
++    other.append(el('h2', {textContent: section.title}), table);
++  }
++}
++
++async function load() {
++  const state = await sendWithPromise('caracolGetState');
++  renderTabFs(state);
++  renderIntelligence(state);
++  renderMemory(state);
++  renderStatus(state);
++}
++
++async function poll() {
++  try {
++    renderStatus(await sendWithPromise('caracolGetState'));
++    if (localDownloading) await refreshLocalModels();
++  } catch (error) {
++    say(String(error), true);
++  }
++}
++
++load().catch(error => say(String(error), true));
++setInterval(poll, 3000);
++)CARACOL";
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/caracol_page.h b/chrome/browser/caracol/ui/caracol_page.h
+new file mode 100644
+index 0000000000..e505208f67
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_page.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_CARACOL_PAGE_H_
++#define CHROME_BROWSER_CARACOL_UI_CARACOL_PAGE_H_
++
++namespace caracol {
++
++// The chrome://caracol page: plain HTML, CSS and a JS module. Kept in C++
++// so the page needs no grit resources (and no upstream pak edit).
++extern const char kCaracolPageHtml[];
++extern const char kCaracolPageCss[];
++extern const char kCaracolPageJs[];
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_PAGE_H_
+diff --git a/chrome/browser/caracol/ui/caracol_settings_handler.cc b/chrome/browser/caracol/ui/caracol_settings_handler.cc
+new file mode 100644
+index 0000000000..2fb6130d97
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_settings_handler.cc
+@@ -0,0 +1,722 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/caracol_settings_handler.h"
++
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "chrome/browser/caracol/caracol_features.h"
++#include "chrome/browser/caracol/intelligence/intelligence_service.h"
++#include "chrome/browser/caracol/memory/memory_service.h"
++#include "chrome/browser/caracol/pref_names.h"
++#include "chrome/browser/caracol/status_sections.h"
++#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
++#include "chrome/browser/caracol/tabfs/tabfs_backends.h"
++#include "chrome/browser/caracol/tabfs/tabfs_service.h"
++#include "chrome/browser/caracol/tabfs/tabfs_service_factory.h"
++#include "chrome/browser/caracol/ui/settings_input.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/web_ui.h"
++
++namespace caracol {
++
++namespace {
++
++using intelligence::IntelligenceService;
++using intelligence::ProviderProfile;
++using intelligence::WireFormat;
++using memory::MemoryService;
++
++constexpr char kBadInput[] = "Invalid input.";
++constexpr char kNoIntelligence[] = "Intelligence is not available.";
++constexpr char kNoMemory[] = "Memory is not available.";
++
++const base::Value* Arg(const base::ListValue& args, size_t index) {
++  return index < args.size() ? &args[index] : nullptr;
++}
++
++const std::string* StringArg(const base::ListValue& args, size_t index) {
++  const base::Value* value = Arg(args, index);
++  return value ? value->GetIfString() : nullptr;
++}
++
++std::string_view WireFormatName(WireFormat format) {
++  return format == WireFormat::kAnthropic ? "anthropic" : "openai";
++}
++
++// The endpoint's own text when it gave one.
++std::string ErrorText(const intelligence::Error& error) {
++  if (!error.message.empty()) {
++    return error.message;
++  }
++  if (error.http_status) {
++    return base::StrCat({"HTTP ", base::NumberToString(error.http_status)});
++  }
++  if (error.net_error) {
++    return base::StrCat(
++        {"Network error ", base::NumberToString(error.net_error)});
++  }
++  return "Request failed.";
++}
++
++std::optional<ProviderProfile> FindProfile(const IntelligenceService& service,
++                                           std::string_view id) {
++  for (ProviderProfile& profile : service.GetProfiles()) {
++    if (profile.id == id) {
++      return std::move(profile);
++    }
++  }
++  return std::nullopt;
++}
++
++base::DictValue ProfileToDict(const ProviderProfile& profile) {
++  // No key: only whether one is set.
++  return base::DictValue()
++      .Set("id", profile.id)
++      .Set("name", profile.name)
++      .Set("base_url", profile.base_url)
++      .Set("wire_format", WireFormatName(profile.wire_format))
++      .Set("model", profile.model)
++      .Set("builtin", profile.builtin)
++      .Set("has_key", profile.has_key)
++      .Set("loopback", profile.loopback);
++}
++
++double ToJsTime(base::Time time) {
++  return time.InMillisecondsFSinceUnixEpochIgnoringNull();
++}
++
++}  // namespace
++
++CaracolSettingsHandler::CaracolSettingsHandler(Profile* profile)
++    : profile_(profile) {}
++
++CaracolSettingsHandler::~CaracolSettingsHandler() = default;
++
++void CaracolSettingsHandler::RegisterMessages() {
++  const std::pair<const char*, Action> kMessages[] = {
++      {"caracolGetState", &CaracolSettingsHandler::GetState},
++      {"caracolSetTabFsMode", &CaracolSettingsHandler::SetTabFsMode},
++      {"caracolSetTabFsAllowScripts",
++       &CaracolSettingsHandler::SetTabFsAllowScripts},
++      {"caracolSetTabFsBackend", &CaracolSettingsHandler::SetTabFsBackend},
++      {"caracolSetIntelligenceEnabled",
++       &CaracolSettingsHandler::SetIntelligenceEnabled},
++      {"caracolSaveProvider", &CaracolSettingsHandler::SaveProvider},
++      {"caracolSetApiKey", &CaracolSettingsHandler::SetApiKey},
++      {"caracolRemoveApiKey", &CaracolSettingsHandler::RemoveApiKey},
++      {"caracolRemoveProvider", &CaracolSettingsHandler::RemoveProvider},
++      {"caracolSetChatProvider", &CaracolSettingsHandler::SetChatProvider},
++      {"caracolSetEmbedProvider", &CaracolSettingsHandler::SetEmbedProvider},
++      {"caracolTestConnection", &CaracolSettingsHandler::TestConnection},
++      {"caracolListModels", &CaracolSettingsHandler::ListModels},
++      {"caracolGetLocalModels", &CaracolSettingsHandler::GetLocalModels},
++      {"caracolDownloadLocalModel",
++       &CaracolSettingsHandler::DownloadLocalModel},
++      {"caracolSetMemoryEnabled", &CaracolSettingsHandler::SetMemoryEnabled},
++      {"caracolSetMemoryPaused", &CaracolSettingsHandler::SetMemoryPaused},
++      {"caracolSetDenylist", &CaracolSettingsHandler::SetDenylist},
++      {"caracolForgetSite", &CaracolSettingsHandler::ForgetSite},
++      {"caracolForgetRange", &CaracolSettingsHandler::ForgetRange},
++      {"caracolSearchMemory", &CaracolSettingsHandler::SearchMemory},
++      {"caracolStartReembed", &CaracolSettingsHandler::StartReembed},
++  };
++  for (const auto& [name, action] : kMessages) {
++    web_ui()->RegisterMessageCallback(
++        name, base::BindRepeating(&CaracolSettingsHandler::Run,
++                                  base::Unretained(this), action));
++  }
++}
++
++void CaracolSettingsHandler::OnJavascriptDisallowed() {
++  weak_factory_.InvalidateWeakPtrs();
++  requests_.clear();  // Cancels pending intelligence calls.
++}
++
++void CaracolSettingsHandler::Run(Action action, const base::ListValue& args) {
++  if (args.empty() || !args[0].is_string()) {
++    return;
++  }
++  AllowJavascript();
++  if (!IsCaracolEnabled()) {
++    Reject(args[0], "Caracol is off.");
++    return;
++  }
++  base::ListValue rest;
++  for (size_t i = 1; i < args.size(); ++i) {
++    rest.Append(args[i].Clone());
++  }
++  (this->*action)(args[0], rest);
++}
++
++void CaracolSettingsHandler::Resolve(const base::Value& id,
++                                     base::Value result) {
++  ResolveJavascriptCallback(id, result);
++}
++
++void CaracolSettingsHandler::Reject(const base::Value& id,
++                                    std::string_view message) {
++  RejectJavascriptCallback(id, base::Value(message));
++}
++
++// ------------------------------------------------------------------- State
++
++void CaracolSettingsHandler::GetState(const base::Value& id,
++                                      const base::ListValue& args) {
++  PrefService* pref_service = profile_->GetPrefs();
++
++  base::ListValue helpers;
++  if (HelperSupervisor* supervisor = HelperSupervisor::Get()) {
++    const base::Time now = base::Time::Now();
++    for (const HelperStatus& status : supervisor->GetStatus()) {
++      const int age_s = static_cast<int>((now - status.since).InSeconds());
++      helpers.Append(base::DictValue()
++                         .Set("name", status.name)
++                         .Set("state", HelperStateName(status.state))
++                         .Set("reason", status.reason)
++                         .Set("restarts", status.restarts)
++                         .Set("pid", static_cast<int>(status.pid))
++                         .Set("port", static_cast<int>(status.port))
++                         .Set("age_s", age_s));
++    }
++  }
++
++  base::DictValue sections;
++  for (const StatusSection& section : GetStatusSections()) {
++    sections.Set(section.id, base::DictValue()
++                                 .Set("title", section.title)
++                                 .Set("rows", section.provider.Run(profile_)));
++  }
++
++  base::DictValue tabfs_state =
++      base::DictValue()
++          .Set("mode", pref_service->GetString(prefs::kTabFsMode))
++          .Set("allow_scripts",
++               pref_service->GetBoolean(prefs::kTabFsAllowScripts))
++          .Set("backend", pref_service->GetString(prefs::kTabFsBackend));
++  // Empty until the service knows it (File Provider: read back from the
++  // domain).
++  tabfs::TabFsService* tabfs_service =
++      tabfs::TabFsServiceFactory::GetForProfile(profile_);
++  tabfs_state.Set("path", tabfs_service
++                              ? tabfs_service->user_path().AsUTF8Unsafe()
++                              : std::string());
++
++  base::DictValue intel_state =
++      base::DictValue()
++          .Set("enabled", pref_service->GetBoolean(prefs::kIntelligenceEnabled))
++          .Set("chat_profile",
++               pref_service->GetString(prefs::kIntelligenceChatProfile))
++          .Set("embed_profile",
++               pref_service->GetString(prefs::kIntelligenceEmbedProfile));
++  base::ListValue profiles;
++  if (IntelligenceService* service =
++          IntelligenceService::GetForProfile(profile_)) {
++    for (const ProviderProfile& profile : service->GetProfiles()) {
++      profiles.Append(ProfileToDict(profile));
++    }
++  }
++  intel_state.Set("profiles", std::move(profiles));
++
++  base::DictValue memory_state =
++      base::DictValue()
++          .Set("enabled", pref_service->GetBoolean(prefs::kMemoryEnabled))
++          .Set("paused", pref_service->GetBoolean(prefs::kMemoryPaused))
++          .Set("denylist",
++               pref_service->GetList(prefs::kMemoryDenylist).Clone());
++
++  base::DictValue state = base::DictValue()
++                              .Set("helpers", std::move(helpers))
++                              .Set("sections", std::move(sections))
++                              .Set("tabfs", std::move(tabfs_state))
++                              .Set("intelligence", std::move(intel_state))
++                              .Set("memory", std::move(memory_state));
++  // Backend availability looks at files: off the UI thread.
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(&tabfs::CheckTabFsBackends,
++                     tabfs::DefaultTabFsBackendPaths()),
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             base::DictValue state,
++             std::vector<tabfs::TabFsBackendInfo> backends) {
++            if (!self) {
++              return;
++            }
++            state.FindDict("tabfs")->Set(
++                "backends", tabfs::TabFsBackendsToValue(backends));
++            self->Resolve(id, base::Value(std::move(state)));
++          },
++          weak_factory_.GetWeakPtr(), id.Clone(), std::move(state)));
++}
++
++void CaracolSettingsHandler::SetBoolPref(const char* pref,
++                                         const base::Value& id,
++                                         const base::ListValue& args) {
++  const base::Value* value = Arg(args, 0);
++  if (!value || !value->is_bool()) {
++    Reject(id, kBadInput);
++    return;
++  }
++  profile_->GetPrefs()->SetBoolean(pref, value->GetBool());
++  Resolve(id, base::Value(true));
++}
++
++// ------------------------------------------------------------------- TabFS
++
++void CaracolSettingsHandler::SetTabFsMode(const base::Value& id,
++                                          const base::ListValue& args) {
++  const base::Value* value = Arg(args, 0);
++  std::optional<std::string> mode =
++      value ? settings::ParseTabFsMode(*value) : std::nullopt;
++  if (!mode) {
++    Reject(id, kBadInput);
++    return;
++  }
++  profile_->GetPrefs()->SetString(prefs::kTabFsMode, *mode);
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::SetTabFsBackend(const base::Value& id,
++                                             const base::ListValue& args) {
++  const base::Value* value = Arg(args, 0);
++  std::optional<std::string> backend =
++      value ? settings::ParseTabFsBackend(*value) : std::nullopt;
++  if (!backend) {
++    Reject(id, kBadInput);
++    return;
++  }
++  profile_->GetPrefs()->SetString(prefs::kTabFsBackend, *backend);
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::SetTabFsAllowScripts(
++    const base::Value& id,
++    const base::ListValue& args) {
++  SetBoolPref(prefs::kTabFsAllowScripts, id, args);
++}
++
++// ------------------------------------------------------------ Intelligence
++
++void CaracolSettingsHandler::SetIntelligenceEnabled(
++    const base::Value& id,
++    const base::ListValue& args) {
++  SetBoolPref(prefs::kIntelligenceEnabled, id, args);
++}
++
++void CaracolSettingsHandler::SaveProvider(const base::Value& id,
++                                          const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const base::Value* form = Arg(args, 0);
++  if (!service || !form) {
++    Reject(id, service ? kBadInput : kNoIntelligence);
++    return;
++  }
++  std::string error;
++  std::optional<ProviderProfile> profile =
++      settings::ParseProviderProfile(*form, &error);
++  if (!profile) {
++    Reject(id, error);
++    return;
++  }
++  // The page does not edit these; keep them on an edit.
++  bool had_key = false;
++  if (!profile->id.empty()) {
++    std::optional<ProviderProfile> old = FindProfile(*service, profile->id);
++    if (!old) {
++      Reject(id, "Unknown profile.");
++      return;
++    }
++    profile->key_header = old->key_header;
++    profile->extra_headers = old->extra_headers;
++    had_key = old->has_key;
++  }
++  base::expected<std::string, intelligence::Error> saved =
++      service->SaveProfile(std::move(*profile));
++  if (!saved.has_value()) {
++    Reject(id, ErrorText(saved.error()));
++    return;
++  }
++  std::optional<ProviderProfile> now = FindProfile(*service, saved.value());
++  Resolve(id, base::Value(base::DictValue()
++                              .Set("id", saved.value())
++                              .Set("key_dropped",
++                                   had_key && now && !now->has_key)));
++}
++
++void CaracolSettingsHandler::SetApiKey(const base::Value& id,
++                                       const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  const base::Value* key_value = Arg(args, 1);
++  std::optional<std::string> key =
++      key_value ? settings::ParseApiKey(*key_value) : std::nullopt;
++  if (!service || !profile_id || !settings::IsValidProfileId(*profile_id) ||
++      !key) {
++    Reject(id, service ? "Enter the key without spaces." : kNoIntelligence);
++    return;
++  }
++  service->SetApiKey(
++      *profile_id, *key,
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             bool ok) {
++            if (!self) {
++              return;
++            }
++            if (ok) {
++              self->Resolve(id, base::Value(true));
++            } else {
++              self->Reject(id, "The key could not be stored.");
++            }
++          },
++          weak_factory_.GetWeakPtr(), id.Clone()));
++}
++
++void CaracolSettingsHandler::RemoveApiKey(const base::Value& id,
++                                          const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  if (!service || !profile_id || !settings::IsValidProfileId(*profile_id)) {
++    Reject(id, service ? kBadInput : kNoIntelligence);
++    return;
++  }
++  // An empty key deletes it (IntelligenceService::SetApiKey).
++  service->SetApiKey(
++      *profile_id, std::string(),
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             bool ok) {
++            if (!self) {
++              return;
++            }
++            if (ok) {
++              self->Resolve(id, base::Value(true));
++            } else {
++              self->Reject(id, "The key could not be removed.");
++            }
++          },
++          weak_factory_.GetWeakPtr(), id.Clone()));
++}
++
++void CaracolSettingsHandler::RemoveProvider(const base::Value& id,
++                                            const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  if (!service || !profile_id || !settings::IsValidProfileId(*profile_id)) {
++    Reject(id, service ? kBadInput : kNoIntelligence);
++    return;
++  }
++  service->RemoveProfile(*profile_id);
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::SetChatProvider(const base::Value& id,
++                                             const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  if (!service || !profile_id || !FindProfile(*service, *profile_id)) {
++    Reject(id, service ? "Unknown profile." : kNoIntelligence);
++    return;
++  }
++  service->SetChatProfile(*profile_id);
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::SetEmbedProvider(const base::Value& id,
++                                              const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  std::optional<ProviderProfile> profile =
++      service && profile_id ? FindProfile(*service, *profile_id)
++                            : std::nullopt;
++  if (!profile) {
++    Reject(id, service ? "Unknown profile." : kNoIntelligence);
++    return;
++  }
++  if (profile->wire_format != WireFormat::kOpenAI) {
++    Reject(id, "An Anthropic-format profile cannot make embeddings.");
++    return;
++  }
++  service->SetEmbedProfile(*profile_id);
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::TestConnection(const base::Value& id,
++                                            const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  if (!service || !profile_id || !settings::IsValidProfileId(*profile_id)) {
++    Reject(id, service ? kBadInput : kNoIntelligence);
++    return;
++  }
++  const int request = next_request_++;
++  requests_[request] = service->TestConnection(
++      *profile_id,
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             int request, intelligence::ConnectionTestResult result) {
++            if (!self) {
++              return;
++            }
++            self->EndRequest(request);
++            self->Resolve(
++                id, base::Value(
++                        base::DictValue()
++                            .Set("ok", result.ok)
++                            .Set("model", result.model)
++                            .Set("embed_dimension",
++                                 static_cast<int>(result.embed_dimension))
++                            .Set("latency_ms", result.latency_ms)
++                            .Set("message", result.message)));
++          },
++          weak_factory_.GetWeakPtr(), id.Clone(), request));
++}
++
++void CaracolSettingsHandler::ListModels(const base::Value& id,
++                                        const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* profile_id = StringArg(args, 0);
++  if (!service || !profile_id || !settings::IsValidProfileId(*profile_id)) {
++    Reject(id, service ? kBadInput : kNoIntelligence);
++    return;
++  }
++  const int request = next_request_++;
++  requests_[request] = service->ListModels(
++      *profile_id,
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             int request,
++             base::expected<std::vector<std::string>, intelligence::Error>
++                 models) {
++            if (!self) {
++              return;
++            }
++            self->EndRequest(request);
++            if (!models.has_value()) {
++              self->Reject(id, ErrorText(models.error()));
++              return;
++            }
++            base::ListValue list;
++            for (std::string& model : models.value()) {
++              list.Append(std::move(model));
++            }
++            self->Resolve(id, base::Value(std::move(list)));
++          },
++          weak_factory_.GetWeakPtr(), id.Clone(), request));
++}
++
++void CaracolSettingsHandler::GetLocalModels(const base::Value& id,
++                                            const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  if (!service) {
++    Reject(id, kNoIntelligence);
++    return;
++  }
++  const int request = next_request_++;
++  requests_[request] = service->GetLocalModelStatus(base::BindOnce(
++      [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++         int request,
++         base::expected<std::vector<intelligence::LocalModelInfo>,
++                        intelligence::Error> models) {
++        if (!self) {
++          return;
++        }
++        self->EndRequest(request);
++        if (!models.has_value()) {
++          self->Reject(id, ErrorText(models.error()));
++          return;
++        }
++        base::ListValue list;
++        for (const intelligence::LocalModelInfo& model : models.value()) {
++          list.Append(
++              base::DictValue()
++                  .Set("name", model.name)
++                  .Set("kind", model.kind)
++                  .Set("size", static_cast<double>(model.size))
++                  .Set("present", model.present)
++                  .Set("bytes_downloaded",
++                       static_cast<double>(model.bytes_downloaded))
++                  .Set("download", model.download)
++                  .Set("error", model.error)
++                  .Set("loaded", model.loaded)
++                  .Set("license", model.license));
++        }
++        self->Resolve(id, base::Value(std::move(list)));
++      },
++      weak_factory_.GetWeakPtr(), id.Clone(), request));
++}
++
++void CaracolSettingsHandler::DownloadLocalModel(const base::Value& id,
++                                                const base::ListValue& args) {
++  IntelligenceService* service = IntelligenceService::GetForProfile(profile_);
++  const std::string* model = StringArg(args, 0);
++  if (!service || !model || !settings::IsValidModelName(*model)) {
++    Reject(id, service ? kBadInput : kNoIntelligence);
++    return;
++  }
++  const int request = next_request_++;
++  requests_[request] = service->DownloadLocalModel(
++      *model,
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             int request, base::expected<void, intelligence::Error> started) {
++            if (!self) {
++              return;
++            }
++            self->EndRequest(request);
++            if (!started.has_value()) {
++              self->Reject(id, ErrorText(started.error()));
++              return;
++            }
++            self->Resolve(id, base::Value(true));
++          },
++          weak_factory_.GetWeakPtr(), id.Clone(), request));
++}
++
++void CaracolSettingsHandler::EndRequest(int request) {
++  requests_.erase(request);
++}
++
++// ------------------------------------------------------------------ Memory
++
++// static
++void CaracolSettingsHandler::OnMemoryDone(
++    base::WeakPtr<CaracolSettingsHandler> self,
++    base::Value id,
++    bool ok,
++    const std::string& error) {
++  if (!self) {
++    return;
++  }
++  if (ok) {
++    self->Resolve(id, base::Value(true));
++  } else {
++    self->Reject(id, error);
++  }
++}
++
++void CaracolSettingsHandler::SetMemoryEnabled(const base::Value& id,
++                                              const base::ListValue& args) {
++  SetBoolPref(prefs::kMemoryEnabled, id, args);
++}
++
++void CaracolSettingsHandler::SetMemoryPaused(const base::Value& id,
++                                             const base::ListValue& args) {
++  SetBoolPref(prefs::kMemoryPaused, id, args);
++}
++
++void CaracolSettingsHandler::SetDenylist(const base::Value& id,
++                                         const base::ListValue& args) {
++  const base::Value* value = Arg(args, 0);
++  std::optional<std::vector<std::string>> hosts =
++      value ? settings::ParseDenylist(*value) : std::nullopt;
++  if (!hosts) {
++    Reject(id, "Enter one host name per line, like example.com.");
++    return;
++  }
++  base::ListValue list;
++  for (std::string& host : *hosts) {
++    list.Append(std::move(host));
++  }
++  profile_->GetPrefs()->SetList(prefs::kMemoryDenylist, std::move(list));
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::ForgetSite(const base::Value& id,
++                                        const base::ListValue& args) {
++  MemoryService* service = MemoryService::GetForProfile(profile_);
++  const std::string* text = StringArg(args, 0);
++  std::optional<std::string> host =
++      text ? settings::NormalizeHost(*text) : std::nullopt;
++  if (!service || !host) {
++    Reject(id, service ? "Enter a host name, like example.com." : kNoMemory);
++    return;
++  }
++  service->ForgetSite(
++      *host,
++      base::BindOnce(&CaracolSettingsHandler::OnMemoryDone,
++                     weak_factory_.GetWeakPtr(), id.Clone()));
++}
++
++void CaracolSettingsHandler::ForgetRange(const base::Value& id,
++                                         const base::ListValue& args) {
++  MemoryService* service = MemoryService::GetForProfile(profile_);
++  const base::Value* from = Arg(args, 0);
++  const base::Value* to = Arg(args, 1);
++  std::optional<std::pair<base::Time, base::Time>> range =
++      from && to ? settings::ParseTimeRange(*from, *to) : std::nullopt;
++  if (!service || !range) {
++    Reject(id, service ? "The start must be before the end." : kNoMemory);
++    return;
++  }
++  service->ForgetTimeRange(
++      range->first, range->second,
++      base::BindOnce(&CaracolSettingsHandler::OnMemoryDone,
++                     weak_factory_.GetWeakPtr(), id.Clone()));
++}
++
++void CaracolSettingsHandler::StartReembed(const base::Value& id,
++                                          const base::ListValue& args) {
++  MemoryService* service = MemoryService::GetForProfile(profile_);
++  if (!service) {
++    Reject(id, kNoMemory);
++    return;
++  }
++  // The owner's go-ahead: it may cost money on a non-loopback embedder.
++  service->StartReembed();
++  Resolve(id, base::Value(true));
++}
++
++void CaracolSettingsHandler::SearchMemory(const base::Value& id,
++                                          const base::ListValue& args) {
++  MemoryService* service = MemoryService::GetForProfile(profile_);
++  const base::Value* text_value = Arg(args, 0);
++  std::optional<std::string> text =
++      text_value ? settings::ParseSearchText(*text_value) : std::nullopt;
++  std::optional<base::Time> since = settings::ParseOptionalTime(Arg(args, 1));
++  std::optional<base::Time> until = settings::ParseOptionalTime(Arg(args, 2));
++  if (!service || !text || !since || !until) {
++    Reject(id, service ? kBadInput : kNoMemory);
++    return;
++  }
++  MemoryService::SearchQuery query;
++  query.text = std::move(*text);
++  query.since = *since;
++  query.until = *until;
++  service->Search(
++      std::move(query),
++      base::BindOnce(
++          [](base::WeakPtr<CaracolSettingsHandler> self, base::Value id,
++             base::expected<std::vector<MemoryService::SearchResult>,
++                            std::string> results) {
++            if (!self) {
++              return;
++            }
++            if (!results.has_value()) {
++              self->Reject(id, results.error());
++              return;
++            }
++            base::ListValue list;
++            for (const MemoryService::SearchResult& result : results.value()) {
++              list.Append(base::DictValue()
++                              .Set("title", result.title)
++                              .Set("url", result.url)
++                              .Set("last_seen", ToJsTime(result.last_seen))
++                              .Set("visits", result.visits)
++                              .Set("snippet", result.snippet));
++            }
++            self->Resolve(id, base::Value(std::move(list)));
++          },
++          weak_factory_.GetWeakPtr(), id.Clone()));
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/caracol_settings_handler.h b/chrome/browser/caracol/ui/caracol_settings_handler.h
+new file mode 100644
+index 0000000000..b3370d3ce0
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_settings_handler.h
+@@ -0,0 +1,93 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_CARACOL_SETTINGS_HANDLER_H_
++#define CHROME_BROWSER_CARACOL_UI_CARACOL_SETTINGS_HANDLER_H_
++
++#include <map>
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "content/public/browser/web_ui_message_handler.h"
++
++class Profile;
++
++namespace caracol::intelligence {
++class Request;
++}
++
++namespace caracol {
++
++// Messages of chrome://caracol (cr.js sendWithPromise). Thin: each message
++// validates its input (settings_input.h) and then sets a pref or calls the
++// component's service. No key ever goes back to the page.
++class CaracolSettingsHandler : public content::WebUIMessageHandler {
++ public:
++  explicit CaracolSettingsHandler(Profile* profile);
++  CaracolSettingsHandler(const CaracolSettingsHandler&) = delete;
++  CaracolSettingsHandler& operator=(const CaracolSettingsHandler&) = delete;
++  ~CaracolSettingsHandler() override;
++
++  // content::WebUIMessageHandler:
++  void RegisterMessages() override;
++  void OnJavascriptDisallowed() override;
++
++ private:
++  // `id` is the JS callback id; `args` are the values after it.
++  using Action = void (CaracolSettingsHandler::*)(const base::Value& id,
++                                                  const base::ListValue& args);
++
++  void Run(Action action, const base::ListValue& args);
++  void Resolve(const base::Value& id, base::Value result);
++  void Reject(const base::Value& id, std::string_view message);
++
++  void GetState(const base::Value& id, const base::ListValue& args);
++  // TabFS.
++  void SetTabFsMode(const base::Value& id, const base::ListValue& args);
++  void SetTabFsAllowScripts(const base::Value& id,
++                            const base::ListValue& args);
++  void SetTabFsBackend(const base::Value& id, const base::ListValue& args);
++  // Intelligence.
++  void SetIntelligenceEnabled(const base::Value& id,
++                              const base::ListValue& args);
++  void SaveProvider(const base::Value& id, const base::ListValue& args);
++  void SetApiKey(const base::Value& id, const base::ListValue& args);
++  void RemoveApiKey(const base::Value& id, const base::ListValue& args);
++  void RemoveProvider(const base::Value& id, const base::ListValue& args);
++  void SetChatProvider(const base::Value& id, const base::ListValue& args);
++  void SetEmbedProvider(const base::Value& id, const base::ListValue& args);
++  void TestConnection(const base::Value& id, const base::ListValue& args);
++  void ListModels(const base::Value& id, const base::ListValue& args);
++  void GetLocalModels(const base::Value& id, const base::ListValue& args);
++  void DownloadLocalModel(const base::Value& id, const base::ListValue& args);
++  // Memory.
++  void SetMemoryEnabled(const base::Value& id, const base::ListValue& args);
++  void SetMemoryPaused(const base::Value& id, const base::ListValue& args);
++  void SetDenylist(const base::Value& id, const base::ListValue& args);
++  void ForgetSite(const base::Value& id, const base::ListValue& args);
++  void ForgetRange(const base::Value& id, const base::ListValue& args);
++  void SearchMemory(const base::Value& id, const base::ListValue& args);
++  void StartReembed(const base::Value& id, const base::ListValue& args);
++
++  void SetBoolPref(const char* pref,
++                   const base::Value& id,
++                   const base::ListValue& args);
++  // Drops a finished intelligence request (`requests_` keeps it alive).
++  void EndRequest(int request);
++  static void OnMemoryDone(base::WeakPtr<CaracolSettingsHandler> self,
++                           base::Value id,
++                           bool ok,
++                           const std::string& error);
++
++  raw_ptr<Profile> profile_;
++  std::map<int, std::unique_ptr<intelligence::Request>> requests_;
++  int next_request_ = 0;
++  base::WeakPtrFactory<CaracolSettingsHandler> weak_factory_{this};
++};
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_SETTINGS_HANDLER_H_
+diff --git a/chrome/browser/caracol/ui/caracol_ui.cc b/chrome/browser/caracol/ui/caracol_ui.cc
+new file mode 100644
+index 0000000000..3e4b305f8a
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_ui.cc
+@@ -0,0 +1,116 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/caracol_ui.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/memory/ref_counted_memory.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/caracol/caracol_features.h"
++#include "chrome/browser/caracol/status_sections.h"
++#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
++#include "chrome/browser/caracol/ui/caracol_page.h"
++#include "chrome/browser/caracol/ui/caracol_settings_handler.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/grit/chrome_unscaled_resources.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/web_ui.h"
++#include "content/public/browser/web_ui_data_source.h"
++#include "content/public/common/url_constants.h"
++#include "ui/base/resource/resource_bundle.h"
++
++namespace caracol {
++
++namespace {
++
++constexpr char kHost[] = "caracol";
++constexpr char kScriptPath[] = "caracol.js";
++constexpr char kStylePath[] = "caracol.css";
++constexpr char kLogoPath[] = "logo.png";
++constexpr char kStatusPath[] = "status.json";
++
++std::string BuildStatusJson(Profile* profile) {
++  base::ListValue helpers;
++  if (HelperSupervisor* supervisor = HelperSupervisor::Get()) {
++    const base::Time now = base::Time::Now();
++    for (const HelperStatus& status : supervisor->GetStatus()) {
++      const int age_s = static_cast<int>((now - status.since).InSeconds());
++      helpers.Append(
++          base::DictValue()
++              .Set("name", status.name)
++              .Set("state", HelperStateName(status.state))
++              .Set("reason", status.reason)
++              .Set("restarts", status.restarts)
++              .Set("pid", static_cast<int>(status.pid))
++              .Set("port", static_cast<int>(status.port))
++              .Set("age_s", age_s));
++    }
++  }
++  base::ListValue sections;
++  for (const StatusSection& section : GetStatusSections()) {
++    sections.Append(base::DictValue()
++                        .Set("id", section.id)
++                        .Set("title", section.title)
++                        .Set("rows", section.provider.Run(profile)));
++  }
++  base::DictValue root;
++  root.Set("feature", IsCaracolEnabled());
++  root.Set("helpers", std::move(helpers));
++  root.Set("sections", std::move(sections));
++  return base::WriteJson(root).value_or("{}");
++}
++
++bool ShouldHandleRequest(const std::string& path) {
++  return path == kStatusPath || path == kScriptPath || path == kStylePath ||
++         path == kLogoPath || path.empty();
++}
++
++void HandleRequest(Profile* profile,
++                   const std::string& path,
++                   content::WebUIDataSource::GotDataCallback callback) {
++  if (path == kLogoPath) {
++    std::move(callback).Run(
++        ui::ResourceBundle::GetSharedInstance().LoadDataResourceBytes(
++            IDR_PRODUCT_LOGO_64));
++    return;
++  }
++  std::string body = path == kStatusPath   ? BuildStatusJson(profile)
++                     : path == kScriptPath ? std::string(kCaracolPageJs)
++                     : path == kStylePath  ? std::string(kCaracolPageCss)
++                                           : std::string(kCaracolPageHtml);
++  std::move(callback).Run(
++      base::MakeRefCounted<base::RefCountedString>(std::move(body)));
++}
++
++}  // namespace
++
++CaracolUIConfig::CaracolUIConfig()
++    : DefaultWebUIConfig(content::kChromeUIScheme, kHost) {}
++
++bool CaracolUIConfig::IsWebUIEnabled(content::BrowserContext* browser_context) {
++  return IsCaracolEnabled() && !browser_context->IsOffTheRecord();
++}
++
++CaracolUI::CaracolUI(content::WebUI* web_ui)
++    : content::WebUIController(web_ui) {
++  Profile* profile = Profile::FromWebUI(web_ui);
++  content::WebUIDataSource* source =
++      content::WebUIDataSource::CreateAndAdd(profile, kHost);
++  // The data source lives as long as the profile.
++  source->SetRequestFilter(
++      base::BindRepeating(&ShouldHandleRequest),
++      base::BindRepeating(&HandleRequest, base::Unretained(profile)));
++  web_ui->AddMessageHandler(std::make_unique<CaracolSettingsHandler>(profile));
++}
++
++CaracolUI::~CaracolUI() = default;
++
++WEB_UI_CONTROLLER_TYPE_IMPL(CaracolUI)
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/caracol_ui.h b/chrome/browser/caracol/ui/caracol_ui.h
+new file mode 100644
+index 0000000000..56f4aed131
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_ui.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_CARACOL_UI_H_
++#define CHROME_BROWSER_CARACOL_UI_CARACOL_UI_H_
++
++#include "content/public/browser/web_ui_controller.h"
++#include "content/public/browser/webui_config.h"
++
++namespace caracol {
++
++class CaracolUI;
++
++// chrome://caracol. Registered only when kCaracol is on; not available in
++// off-the-record profiles (settings belong to the regular profile).
++class CaracolUIConfig : public content::DefaultWebUIConfig<CaracolUI> {
++ public:
++  CaracolUIConfig();
++
++  // content::WebUIConfig:
++  bool IsWebUIEnabled(content::BrowserContext* browser_context) override;
++};
++
++// Settings and status page: TabFS, intelligence, memory, helpers. Static
++// HTML/CSS/JS (caracol_page.cc); data and actions through
++// CaracolSettingsHandler. chrome://caracol/status.json stays as a read-only
++// summary for scripts (feature, helpers, sections).
++class CaracolUI : public content::WebUIController {
++ public:
++  explicit CaracolUI(content::WebUI* web_ui);
++  CaracolUI(const CaracolUI&) = delete;
++  CaracolUI& operator=(const CaracolUI&) = delete;
++  ~CaracolUI() override;
++
++  WEB_UI_CONTROLLER_TYPE_DECL();
++};
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_UI_H_
+diff --git a/chrome/browser/caracol/ui/settings_input.cc b/chrome/browser/caracol/ui/settings_input.cc
+new file mode 100644
+index 0000000000..104c6a6b2e
+--- /dev/null
++++ b/chrome/browser/caracol/ui/settings_input.cc
+@@ -0,0 +1,254 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/settings_input.h"
++
++#include <cmath>
++#include <set>
++#include <utility>
++
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/caracol/pref_names.h"
++#include "chrome/browser/caracol/tabfs/tabfs_backends.h"
++
++namespace caracol::settings {
++
++namespace {
++
++bool IsLdhLabel(std::string_view label) {
++  if (label.empty() || label.size() > 63 || label.front() == '-' ||
++      label.back() == '-') {
++    return false;
++  }
++  for (char c : label) {
++    if (!base::IsAsciiLower(c) && !base::IsAsciiDigit(c) && c != '-') {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool IsPrintableNoSpace(std::string_view text) {
++  for (char c : text) {
++    if (c <= ' ' || c > '~') {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool HasControlChar(std::string_view text) {
++  for (char c : text) {
++    if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// A trimmed string field of at most `max` chars without control chars.
++std::optional<std::string> ParseField(const base::DictValue& dict,
++                                      std::string_view key,
++                                      size_t max) {
++  const std::string* text = dict.FindString(key);
++  if (!text) {
++    return std::nullopt;
++  }
++  std::string_view trimmed = base::TrimWhitespaceASCII(*text, base::TRIM_ALL);
++  if (trimmed.size() > max || HasControlChar(trimmed)) {
++    return std::nullopt;
++  }
++  return std::string(trimmed);
++}
++
++}  // namespace
++
++std::optional<std::string> ParseTabFsMode(const base::Value& value) {
++  const std::string* mode = value.GetIfString();
++  if (mode && (*mode == prefs::kTabFsModeOff ||
++               *mode == prefs::kTabFsModeReadOnly ||
++               *mode == prefs::kTabFsModeReadWrite)) {
++    return *mode;
++  }
++  return std::nullopt;
++}
++
++std::optional<std::string> ParseTabFsBackend(const base::Value& value) {
++  const std::string* backend = value.GetIfString();
++  if (backend && tabfs::ParseTabFsBackend(*backend)) {
++    return *backend;
++  }
++  return std::nullopt;
++}
++
++std::optional<std::string> NormalizeHost(std::string_view text) {
++  std::string host =
++      base::ToLowerASCII(base::TrimWhitespaceASCII(text, base::TRIM_ALL));
++  if (!host.empty() && host.back() == '.') {
++    host.pop_back();
++  }
++  if (host.empty() || host.size() > 253) {
++    return std::nullopt;
++  }
++  for (std::string_view label : base::SplitStringPiece(
++           host, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    if (!IsLdhLabel(label)) {
++      return std::nullopt;
++    }
++  }
++  return host;
++}
++
++std::optional<std::vector<std::string>> ParseDenylist(
++    const base::Value& value) {
++  const base::ListValue* list = value.GetIfList();
++  if (!list || list->size() > kMaxDenylistEntries) {
++    return std::nullopt;
++  }
++  std::vector<std::string> hosts;
++  std::set<std::string> seen;
++  for (const base::Value& entry : *list) {
++    const std::string* text = entry.GetIfString();
++    std::optional<std::string> host =
++        text ? NormalizeHost(*text) : std::nullopt;
++    if (!host) {
++      return std::nullopt;
++    }
++    if (seen.insert(*host).second) {
++      hosts.push_back(std::move(*host));
++    }
++  }
++  return hosts;
++}
++
++std::optional<base::Time> ParseOptionalTime(const base::Value* ms) {
++  if (!ms || ms->is_none()) {
++    return base::Time();
++  }
++  if (!ms->is_int() && !ms->is_double()) {
++    return std::nullopt;
++  }
++  const double value = ms->GetDouble();
++  if (!std::isfinite(value) || value < 0) {
++    return std::nullopt;
++  }
++  return base::Time::FromMillisecondsSinceUnixEpoch(value);
++}
++
++std::optional<std::pair<base::Time, base::Time>> ParseTimeRange(
++    const base::Value& from_ms,
++    const base::Value& to_ms) {
++  if (from_ms.is_none() || to_ms.is_none()) {
++    return std::nullopt;
++  }
++  std::optional<base::Time> from = ParseOptionalTime(&from_ms);
++  std::optional<base::Time> to = ParseOptionalTime(&to_ms);
++  if (!from || !to || *from >= *to) {
++    return std::nullopt;
++  }
++  return std::make_pair(*from, *to);
++}
++
++std::optional<std::string> ParseSearchText(const base::Value& value) {
++  const std::string* text = value.GetIfString();
++  if (!text) {
++    return std::nullopt;
++  }
++  std::string_view trimmed = base::TrimWhitespaceASCII(*text, base::TRIM_ALL);
++  if (trimmed.size() > kMaxSearchText || HasControlChar(trimmed)) {
++    return std::nullopt;
++  }
++  return std::string(trimmed);
++}
++
++bool IsValidProfileId(std::string_view id) {
++  if (id == "anthropic" || id == "local" || id == "local-embed") {
++    return true;
++  }
++  constexpr std::string_view kCustom = "custom-";
++  if (id.size() > 64 || id.size() == kCustom.size() ||
++      !id.starts_with(kCustom)) {
++    return false;
++  }
++  for (char c : id.substr(kCustom.size())) {
++    if (!base::IsAsciiAlphaNumeric(c) && c != '-') {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::optional<intelligence::ProviderProfile> ParseProviderProfile(
++    const base::Value& value,
++    std::string* error) {
++  const base::DictValue* dict = value.GetIfDict();
++  if (!dict) {
++    *error = "Bad form data.";
++    return std::nullopt;
++  }
++  intelligence::ProviderProfile profile;
++  if (const std::string* id = dict->FindString("id"); id && !id->empty()) {
++    if (!IsValidProfileId(*id)) {
++      *error = "Unknown profile.";
++      return std::nullopt;
++    }
++    profile.id = *id;
++  }
++  std::optional<std::string> name = ParseField(*dict, "name", kMaxName);
++  std::optional<std::string> base_url =
++      ParseField(*dict, "base_url", kMaxBaseUrl);
++  std::optional<std::string> model = ParseField(*dict, "model", kMaxModel);
++  if (!name || !base_url || !model) {
++    *error = "A field is missing, too long or has control characters.";
++    return std::nullopt;
++  }
++  if (base_url->find_first_of(" \t") != std::string::npos) {
++    *error = "The base URL must not contain spaces.";
++    return std::nullopt;
++  }
++  const std::string* format = dict->FindString("wire_format");
++  if (format && *format == "openai") {
++    profile.wire_format = intelligence::WireFormat::kOpenAI;
++  } else if (format && *format == "anthropic") {
++    profile.wire_format = intelligence::WireFormat::kAnthropic;
++  } else {
++    *error = "The wire format must be openai or anthropic.";
++    return std::nullopt;
++  }
++  if (name->empty()) {
++    *error = "Enter a name.";
++    return std::nullopt;
++  }
++  profile.name = std::move(*name);
++  profile.base_url = std::move(*base_url);
++  profile.model = std::move(*model);
++  return profile;
++}
++
++bool IsValidModelName(std::string_view name) {
++  if (name.empty() || name.size() > 100) {
++    return false;
++  }
++  for (char c : name) {
++    if (!base::IsAsciiAlphaNumeric(c) && c != '.' && c != '_' && c != ':' &&
++        c != '-') {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::optional<std::string> ParseApiKey(const base::Value& value) {
++  const std::string* text = value.GetIfString();
++  if (!text) {
++    return std::nullopt;
++  }
++  std::string_view key = base::TrimWhitespaceASCII(*text, base::TRIM_ALL);
++  if (key.empty() || key.size() > kMaxApiKey || !IsPrintableNoSpace(key)) {
++    return std::nullopt;
++  }
++  return std::string(key);
++}
++
++}  // namespace caracol::settings
+diff --git a/chrome/browser/caracol/ui/settings_input.h b/chrome/browser/caracol/ui/settings_input.h
+new file mode 100644
+index 0000000000..bca21b322d
+--- /dev/null
++++ b/chrome/browser/caracol/ui/settings_input.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_SETTINGS_INPUT_H_
++#define CHROME_BROWSER_CARACOL_UI_SETTINGS_INPUT_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/caracol/intelligence/chat_types.h"
++
++// Validation of every value that chrome://caracol sends to the browser. The
++// page is trusted UI, but the browser still checks types, sizes and formats
++// here before a value reaches a pref or a service. Pure functions; base only.
++namespace caracol::settings {
++
++inline constexpr size_t kMaxDenylistEntries = 1000;
++inline constexpr size_t kMaxSearchText = 1000;
++inline constexpr size_t kMaxApiKey = 4096;
++inline constexpr size_t kMaxModel = 200;
++inline constexpr size_t kMaxName = 100;
++inline constexpr size_t kMaxBaseUrl = 2048;
++
++// "off" | "read_only" | "read_write", else nullopt.
++std::optional<std::string> ParseTabFsMode(const base::Value& value);
++
++// "fileprovider" | "fuse-t" | "macfuse" (tabfs::ParseTabFsBackend), else
++// nullopt.
++std::optional<std::string> ParseTabFsBackend(const base::Value& value);
++
++// A host as stored in caracol.memory.denylist and passed to ForgetSite:
++// trimmed, lower case, one trailing dot removed; LDH labels of 1..63 chars
++// (punycode for IDN), 253 chars at most. Rejects schemes, ports, paths and
++// wildcards ("example.com" already covers its subdomains).
++std::optional<std::string> NormalizeHost(std::string_view text);
++
++// A list of hosts (NormalizeHost each), duplicates removed, order kept.
++// Nullopt if any entry is invalid or there are too many.
++std::optional<std::vector<std::string>> ParseDenylist(const base::Value& value);
++
++// [from, to) from two JS millisecond timestamps; nullopt unless finite,
++// >= 0 and from < to.
++std::optional<std::pair<base::Time, base::Time>> ParseTimeRange(
++    const base::Value& from_ms,
++    const base::Value& to_ms);
++
++// A JS millisecond timestamp, or null/absent → null base::Time.
++// Nullopt if it is neither a finite number >= 0 nor null.
++std::optional<base::Time> ParseOptionalTime(const base::Value* ms);
++
++// Free search text, trimmed, at most kMaxSearchText chars.
++std::optional<std::string> ParseSearchText(const base::Value& value);
++
++// Profile ids: "anthropic", "local" or "custom-<letters, digits, '-'>",
++// at most 64 chars.
++bool IsValidProfileId(std::string_view id);
++
++// The "add custom" / "edit" form: {id?, name, base_url, wire_format, model}.
++// Checks types, sizes and the wire format string; the URL rule (https except
++// loopback) is the service's (SaveProfile returns kInsecureUrl). Sets `error`
++// to an English message when it returns nullopt.
++std::optional<intelligence::ProviderProfile> ParseProviderProfile(
++    const base::Value& value,
++    std::string* error);
++
++// A local model name as the helper lists it ("gemma4:e2b"): 1..100 chars of
++// letters, digits and . _ : -
++bool IsValidModelName(std::string_view name);
++
++// An API key: trimmed, 1..kMaxApiKey printable ASCII chars, no spaces.
++std::optional<std::string> ParseApiKey(const base::Value& value);
++
++}  // namespace caracol::settings
++
++#endif  // CHROME_BROWSER_CARACOL_UI_SETTINGS_INPUT_H_
+diff --git a/chrome/browser/caracol/ui/settings_input_unittest.cc b/chrome/browser/caracol/ui/settings_input_unittest.cc
+new file mode 100644
+index 0000000000..fb57583edb
+--- /dev/null
++++ b/chrome/browser/caracol/ui/settings_input_unittest.cc
+@@ -0,0 +1,180 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/settings_input.h"
++
++#include <string>
++
++#include "base/json/json_reader.h"
++#include "chrome/browser/caracol/pref_names.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace caracol::settings {
++namespace {
++
++base::Value Json(std::string_view json) {
++  return base::JSONReader::Read(json, base::JSON_PARSE_RFC).value();
++}
++
++TEST(CaracolSettingsInputTest, TabFsMode) {
++  EXPECT_EQ(ParseTabFsMode(base::Value("off")), "off");
++  EXPECT_EQ(ParseTabFsMode(base::Value("read_only")), "read_only");
++  EXPECT_EQ(ParseTabFsMode(base::Value("read_write")), "read_write");
++  EXPECT_FALSE(ParseTabFsMode(base::Value("READ_WRITE")));
++  EXPECT_FALSE(ParseTabFsMode(base::Value("")));
++  EXPECT_FALSE(ParseTabFsMode(base::Value(1)));
++}
++
++TEST(CaracolSettingsInputTest, TabFsBackend) {
++  EXPECT_EQ(ParseTabFsBackend(base::Value("fileprovider")), "fileprovider");
++  EXPECT_EQ(ParseTabFsBackend(base::Value("fuse-t")), "fuse-t");
++  EXPECT_EQ(ParseTabFsBackend(base::Value("macfuse")), "macfuse");
++  EXPECT_EQ(ParseTabFsBackend(base::Value(prefs::kTabFsBackendDefault)),
++            "fileprovider");
++  EXPECT_FALSE(ParseTabFsBackend(base::Value("MACFUSE")));
++  EXPECT_FALSE(ParseTabFsBackend(base::Value("fuse_t")));
++  EXPECT_FALSE(ParseTabFsBackend(base::Value("kext")));
++  EXPECT_FALSE(ParseTabFsBackend(base::Value("")));
++  EXPECT_FALSE(ParseTabFsBackend(base::Value(1)));
++  EXPECT_FALSE(ParseTabFsBackend(base::Value()));
++}
++
++TEST(CaracolSettingsInputTest, NormalizeHost) {
++  EXPECT_EQ(NormalizeHost("Example.COM"), "example.com");
++  EXPECT_EQ(NormalizeHost("  mail.example.com.  "), "mail.example.com");
++  EXPECT_EQ(NormalizeHost("xn--bcher-kva.de"), "xn--bcher-kva.de");
++  EXPECT_EQ(NormalizeHost("localhost"), "localhost");
++  EXPECT_FALSE(NormalizeHost(""));
++  EXPECT_FALSE(NormalizeHost("."));
++  EXPECT_FALSE(NormalizeHost("https://example.com"));
++  EXPECT_FALSE(NormalizeHost("example.com/path"));
++  EXPECT_FALSE(NormalizeHost("example.com:443"));
++  EXPECT_FALSE(NormalizeHost("*.example.com"));
++  EXPECT_FALSE(NormalizeHost("a..b"));
++  EXPECT_FALSE(NormalizeHost("-a.com"));
++  EXPECT_FALSE(NormalizeHost("a-.com"));
++  EXPECT_FALSE(NormalizeHost("bücher.de"));
++  EXPECT_FALSE(NormalizeHost(std::string(64, 'a') + ".com"));
++  EXPECT_FALSE(NormalizeHost(std::string(250, 'a').append(".com")));
++}
++
++TEST(CaracolSettingsInputTest, Denylist) {
++  EXPECT_EQ(ParseDenylist(Json(R"(["A.com", "b.org", "a.com"])")),
++            (std::vector<std::string>{"a.com", "b.org"}));
++  EXPECT_EQ(ParseDenylist(Json("[]")), std::vector<std::string>());
++  EXPECT_FALSE(ParseDenylist(Json(R"(["a.com", "bad host"])")));
++  EXPECT_FALSE(ParseDenylist(Json(R"(["a.com", 3])")));
++  EXPECT_FALSE(ParseDenylist(Json(R"("a.com")")));
++  base::ListValue too_many;
++  for (size_t i = 0; i <= kMaxDenylistEntries; ++i) {
++    too_many.Append("a.com");
++  }
++  EXPECT_FALSE(ParseDenylist(base::Value(std::move(too_many))));
++}
++
++TEST(CaracolSettingsInputTest, TimeRange) {
++  auto range = ParseTimeRange(base::Value(1000.0), base::Value(2000));
++  ASSERT_TRUE(range);
++  EXPECT_EQ(range->first, base::Time::FromMillisecondsSinceUnixEpoch(1000.0));
++  EXPECT_EQ(range->second, base::Time::FromMillisecondsSinceUnixEpoch(2000.0));
++  EXPECT_FALSE(ParseTimeRange(base::Value(2000), base::Value(2000)));
++  EXPECT_FALSE(ParseTimeRange(base::Value(3000), base::Value(2000)));
++  EXPECT_FALSE(ParseTimeRange(base::Value(-1), base::Value(2000)));
++  EXPECT_FALSE(ParseTimeRange(base::Value(), base::Value(2000)));
++  EXPECT_FALSE(ParseTimeRange(base::Value("1"), base::Value(2000)));
++}
++
++TEST(CaracolSettingsInputTest, OptionalTime) {
++  EXPECT_EQ(ParseOptionalTime(nullptr), base::Time());
++  base::Value none;
++  EXPECT_EQ(ParseOptionalTime(&none), base::Time());
++  base::Value ms(5000.0);
++  EXPECT_EQ(ParseOptionalTime(&ms),
++            base::Time::FromMillisecondsSinceUnixEpoch(5000.0));
++  base::Value text("5000");
++  EXPECT_FALSE(ParseOptionalTime(&text));
++}
++
++TEST(CaracolSettingsInputTest, SearchText) {
++  EXPECT_EQ(ParseSearchText(base::Value("  page about X ")), "page about X");
++  EXPECT_EQ(ParseSearchText(base::Value("")), "");
++  EXPECT_FALSE(ParseSearchText(base::Value(std::string(1001, 'a'))));
++  EXPECT_FALSE(ParseSearchText(base::Value("a\x01" "b")));
++  EXPECT_FALSE(ParseSearchText(base::Value(true)));
++}
++
++TEST(CaracolSettingsInputTest, ProfileId) {
++  EXPECT_TRUE(IsValidProfileId("anthropic"));
++  EXPECT_TRUE(IsValidProfileId("local"));
++  EXPECT_TRUE(IsValidProfileId("local-embed"));
++  EXPECT_TRUE(IsValidProfileId("custom-1b2c-3d"));
++  EXPECT_FALSE(IsValidProfileId("custom-"));
++  EXPECT_FALSE(IsValidProfileId("custom-a_b"));
++  EXPECT_FALSE(IsValidProfileId("other"));
++  EXPECT_FALSE(IsValidProfileId("custom-" + std::string(60, 'a')));
++}
++
++TEST(CaracolSettingsInputTest, ProviderProfile) {
++  std::string error;
++  auto profile = ParseProviderProfile(
++      Json(R"({"name": " Ollama on this Mac ",
++               "base_url": "http://127.0.0.1:11434/v1",
++               "wire_format": "openai", "model": "phi4-mini"})"),
++      &error);
++  ASSERT_TRUE(profile) << error;
++  EXPECT_EQ(profile->id, "");
++  EXPECT_EQ(profile->name, "Ollama on this Mac");
++  EXPECT_EQ(profile->base_url, "http://127.0.0.1:11434/v1");
++  EXPECT_EQ(profile->wire_format, intelligence::WireFormat::kOpenAI);
++  EXPECT_EQ(profile->model, "phi4-mini");
++  EXPECT_FALSE(profile->has_key);
++
++  profile = ParseProviderProfile(
++      Json(R"({"id": "anthropic", "name": "Anthropic", "base_url": "",
++               "wire_format": "anthropic", "model": "m"})"),
++      &error);
++  ASSERT_TRUE(profile) << error;
++  EXPECT_EQ(profile->wire_format, intelligence::WireFormat::kAnthropic);
++
++  EXPECT_FALSE(ParseProviderProfile(
++      Json(R"({"name": "x", "base_url": "u", "wire_format": "grpc",
++               "model": ""})"),
++      &error));
++  EXPECT_FALSE(ParseProviderProfile(
++      Json(R"({"id": "evil", "name": "x", "base_url": "u",
++               "wire_format": "openai", "model": ""})"),
++      &error));
++  EXPECT_FALSE(ParseProviderProfile(
++      Json(R"({"name": "", "base_url": "u", "wire_format": "openai",
++               "model": ""})"),
++      &error));
++  EXPECT_FALSE(ParseProviderProfile(
++      Json(R"({"name": "x", "base_url": "http://a b", "wire_format": "openai",
++               "model": ""})"),
++      &error));
++  EXPECT_FALSE(ParseProviderProfile(
++      Json(R"({"name": "x", "wire_format": "openai", "model": ""})"), &error));
++  EXPECT_FALSE(ParseProviderProfile(Json("[]"), &error));
++  EXPECT_FALSE(error.empty());
++}
++
++TEST(CaracolSettingsInputTest, ModelName) {
++  EXPECT_TRUE(IsValidModelName("gemma4:e2b"));
++  EXPECT_TRUE(IsValidModelName("embeddinggemma:300m-qat-q8_0"));
++  EXPECT_FALSE(IsValidModelName(""));
++  EXPECT_FALSE(IsValidModelName("../etc/passwd"));
++  EXPECT_FALSE(IsValidModelName("a b"));
++  EXPECT_FALSE(IsValidModelName(std::string(101, 'm')));
++}
++
++TEST(CaracolSettingsInputTest, ApiKey) {
++  EXPECT_EQ(ParseApiKey(base::Value("  sk-ant-abc123 \n")), "sk-ant-abc123");
++  EXPECT_FALSE(ParseApiKey(base::Value("")));
++  EXPECT_FALSE(ParseApiKey(base::Value("sk ant")));
++  EXPECT_FALSE(ParseApiKey(base::Value("sk-ä")));
++  EXPECT_FALSE(ParseApiKey(base::Value(std::string(4097, 'k'))));
++  EXPECT_FALSE(ParseApiKey(base::Value(42)));
++}
++
++}  // namespace
++}  // namespace caracol::settings
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+index 41b28743df..c16ad68744 100644
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -35,6 +35,7 @@
+ #include "chrome/browser/browser_features.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/browser_process_impl.h"
++#include "chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h"
+ #include "chrome/browser/chrome_browser_main_extra_parts.h"
+ #include "chrome/browser/component_updater/registration.h"
+ #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
+@@ -855,6 +856,8 @@ std::unique_ptr<content::BrowserMainParts> ChromeBrowserMainParts::Create(
+ 
+   main_parts->AddParts(std::make_unique<ChromeBrowserMainExtraPartsMemory>());
+ 
++  main_parts->AddParts(std::make_unique<ChromeBrowserMainExtraPartsCaracol>());
++
+   chrome::AddMetricsExtraParts(main_parts.get());
+ 
+   main_parts->AddParts(
+diff --git a/chrome/browser/prefs/BUILD.gn b/chrome/browser/prefs/BUILD.gn
+index fd4a1c2e20..ec85547529 100644
+--- a/chrome/browser/prefs/BUILD.gn
++++ b/chrome/browser/prefs/BUILD.gn
+@@ -69,6 +69,7 @@ source_set("impl") {
+     "//chrome/browser/accessibility/accessibility_prefs",
+     "//chrome/browser/autocomplete:aim_eligibility_service",
+     "//chrome/browser/background/glic",
++    "//chrome/browser/caracol:hooks",
+     "//chrome/browser/component_updater",
+     "//chrome/browser/context_hub",
+     "//chrome/browser/devtools",
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index 4d70dcc519..276f0c62d0 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/accessibility/page_colors_controller.h"
+ #include "chrome/browser/accessibility/prefers_default_scrollbar_styles_prefs.h"
+ #include "chrome/browser/browser_process_impl.h"
++#include "chrome/browser/caracol/caracol_prefs.h"
+ #include "chrome/browser/chrome_content_browser_client.h"
+ #include "chrome/browser/component_updater/component_updater_prefs.h"
+ #include "chrome/browser/context_hub/prefs.h"
+@@ -2123,6 +2124,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   autofill::prefs::RegisterProfilePrefs(registry);
+   browsing_data::prefs::RegisterBrowserUserPrefs(registry);
+   capture_policy::RegisterProfilePrefs(registry);
++  caracol::RegisterProfilePrefs(registry);
+   certificate_transparency::prefs::RegisterPrefs(registry);
+   ChromeContentBrowserClient::RegisterProfilePrefs(registry);
+   chrome_labs_prefs::RegisterProfilePrefs(registry);
+diff --git a/chrome/browser/ui/tabs/BUILD.gn b/chrome/browser/ui/tabs/BUILD.gn
+index ef685bab09..49b599b170 100644
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -552,6 +552,7 @@ if (!is_android) {
+       "//chrome/browser/banners",
+       "//chrome/browser/bookmarks",
+       "//chrome/browser/breadcrumbs",
++      "//chrome/browser/caracol:hooks",
+       "//chrome/browser/collaboration/messaging",
+       "//chrome/browser/commerce",
+       "//chrome/browser/commerce/in_stock_notification",
+diff --git a/chrome/browser/ui/tabs/tab_features.cc b/chrome/browser/ui/tabs/tab_features.cc
+index aaef65951a..b8ec375f2d 100644
+--- a/chrome/browser/ui/tabs/tab_features.cc
++++ b/chrome/browser/ui/tabs/tab_features.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/breadcrumbs/breadcrumb_manager_tab_helper.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/caracol/caracol_tab_helpers.h"
+ #include "chrome/browser/chained_back_navigation_tracker.h"
+ #include "chrome/browser/commerce/in_stock_notification/in_stock_notification_manager.h"
+ #include "chrome/browser/commerce/shopping_service_factory.h"
+@@ -435,6 +436,7 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+   tab_subscriptions_.push_back(webui::InitEmbeddingContext(&tab));
+ 
+   CreateSessionServiceTabHelper(tab.GetContents());
++  caracol::AttachTabHelpers(tab.GetContents());
+ 
+   zoom::ZoomController::CreateForWebContents(tab.GetContents());
+ 

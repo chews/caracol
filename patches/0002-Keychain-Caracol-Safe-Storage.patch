@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chris Hughes <157905+chews@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:00:00 -0800
+Subject: [PATCH 2/6] Keychain: Caracol Safe Storage
+
+Caracol keeps its own keychain item instead of sharing Chromium's.
+
+diff --git a/components/os_crypt/common/keychain_password_mac.mm b/components/os_crypt/common/keychain_password_mac.mm
+index 212b930952..796cf6bbf7 100644
+--- a/components/os_crypt/common/keychain_password_mac.mm
++++ b/components/os_crypt/common/keychain_password_mac.mm
+@@ -35,8 +35,8 @@
+ const char kDefaultServiceName[] = "Chrome Safe Storage";
+ const char kDefaultAccountName[] = "Chrome";
+ #else
+-const char kDefaultServiceName[] = "Chromium Safe Storage";
+-const char kDefaultAccountName[] = "Chromium";
++const char kDefaultServiceName[] = "Caracol Safe Storage";
++const char kDefaultAccountName[] = "Caracol";
+ #endif
+ 
+ // These values are persisted to logs. Entries should not be renumbered and
