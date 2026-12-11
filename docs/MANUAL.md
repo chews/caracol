@@ -101,6 +101,26 @@ file). Agents read it with:
 relate query --database "<profile>/Caracol/memory/graph" --read-only=live --mode jsonl "<Cypher>"
 ```
 
+### Ask your memory (chrome://caracol/ask)
+
+Type a question about pages you visited ("Ask your memory" on chrome://caracol). Caracol
+searches memory, gives the best text extracts to your **chat profile** and streams the answer
+with numbered links to the pages it used. Enter asks, Shift+Enter starts a new line, Stop ends
+the answer. Needs intelligence and memory on. One question at a time; each question stands
+alone (no conversation).
+
+- The local model ("local") reads slowly: 3 extracts of 700 characters, and the first words can
+  take a minute or more. Other profiles get 8 extracts of 1,200 characters.
+- **A profile that is not on this Mac (Anthropic, a remote endpoint) receives your question and
+  the page text of the extracts.** The page says so above the question box.
+- **Previous questions:** completed answers (also "nothing found") are kept on this Mac, in this
+  profile, newest first, the last 50: time, question, profile; open one for its answer and
+  sources; "Ask again" puts the question back in the box; "Remove" deletes one, "Clear history"
+  all. Stopped and failed asks are not kept. Memory's "Forget this site" also removes the
+  answers that cite that site; "Forget this time range" (and forgetting all memory) removes every
+  kept answer. Nothing is logged. Nothing is sent while intelligence is off. Not available in
+  private windows.
+
 ## 4. Where the data is, and how to delete it
 
 `<profile>` is `~/Library/Application Support/Caracol/Default` (other profiles: `Profile 1`,

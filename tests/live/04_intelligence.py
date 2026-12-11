@@ -22,6 +22,10 @@ Environment: OLLAMA (default http://127.0.0.1:11434), CHAT_MODEL, EMBED_MODEL.
   CARACOL_LIVE_DOWNLOAD=1   Also: a download keeps the process past the idle time
                             (needs the network; downloads 620 MB into the temp profile;
                             do not combine with CARACOL_LLM_MODELS).
+  ANTHROPIC_KEY             Also: the Anthropic model pull-down of chrome://caracol with
+                            the owner's key (listed without a click, a pick saves it, a
+                            test connection works); the key is only a message argument,
+                            never printed or written, removed at the end and scanned for.
 """
 import json
 import os
@@ -36,6 +40,7 @@ OLLAMA = os.environ.get("OLLAMA", "http://127.0.0.1:11434")
 CHAT_MODEL = os.environ.get("CHAT_MODEL", "phi4-mini")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
 KEY = "sk-live-" + secrets.token_hex(16)   # A dummy: Ollama ignores it.
+ANTHROPIC_KEY = os.environ.get("ANTHROPIC_KEY", "")
 SLOW = 90                                   # Endpoint calls: up to 60 s by design.
 LOCAL_SLOW = 240                            # A cold local model loads GBs into the GPU.
 IDLE_SECONDS = 300                          # kLocalModelIdleTimeout.
@@ -159,6 +164,39 @@ with Browser() as browser:
                      test["ok"] and value.get("ok") is False and
                      "no-such-model-caracol" in value.get("message", ""),
                      str(test)[:300])
+
+    # The Anthropic model pull-down, with the owner's key.
+    if ANTHROPIC_KEY:
+        stored = settings.call("caracolSetApiKey", "anthropic", ANTHROPIC_KEY, timeout=45)
+        if report.check("anthropic: the key is stored", stored["ok"],
+                        stored.get("error", "")[:200]):
+            settings.page.navigate("chrome://caracol/")
+            options = "[...document.querySelectorAll('#anthropic-model option')]" \
+                      ".map(o => o.value).filter(Boolean)"
+            listed = wait_for(lambda: (lambda o: o if len(o) > 3 else None)(
+                settings.page.evaluate(options)), SLOW, 1) or []
+            report.check("anthropic: the model pull-down fills without a click",
+                         len(listed) > 3, settings.page.evaluate(
+                             "document.getElementById('anthropic-models-note').textContent"))
+            if listed:
+                pick = (sorted((m for m in listed if "haiku" in m), reverse=True) or listed)[0]
+                settings.page.evaluate(
+                    "(() => { const s = document.getElementById('anthropic-model');"
+                    f" s.value = {json.dumps(pick)}; s.dispatchEvent(new Event('change')); }})()")
+                model = lambda: next(p["model"] for p in settings.state()["intelligence"]
+                                     ["profiles"] if p["id"] == "anthropic")
+                report.check("anthropic: picking a model saves it",
+                             wait_for(lambda: model() == pick, 10, 0.5), f"{pick} / {model()}")
+                test = settings.call("caracolTestConnection", "anthropic", timeout=SLOW)
+                value = test.get("value") or {}
+                report.check("anthropic: the test connection works with the picked model",
+                             test["ok"] and value.get("ok") is True,
+                             str(value.get("message", test.get("error", "")))[:200])
+        removed = settings.call("caracolRemoveApiKey", "anthropic", timeout=45)
+        report.check("anthropic: the key is removed", removed["ok"],
+                     removed.get("error", "")[:200])
+    else:
+        report.skip("the Anthropic model pull-down", "ANTHROPIC_KEY is not set")
 
     # A refused connection is an error, not a hang (port 9 is closed).
     saved = settings.must("caracolSaveProvider", {
@@ -290,6 +328,18 @@ for path in tree_files(browser.user_data_dir):
     except OSError:
         pass
 report.check("no file of the user data dir contains the key", not leaks, str(leaks))
+if ANTHROPIC_KEY:
+    needle = ANTHROPIC_KEY.encode()
+    found = []
+    for path in tree_files(browser.user_data_dir):
+        try:
+            with open(path, "rb") as f:
+                if needle in f.read():
+                    found.append(os.path.relpath(path, browser.user_data_dir))
+        except OSError:
+            pass
+    report.check("no file of the user data dir contains the Anthropic key", not found,
+                 str(found))
 prefs_path = os.path.join(browser.profile_dir, "Preferences")
 with open(prefs_path) as f:
     prefs = json.load(f)

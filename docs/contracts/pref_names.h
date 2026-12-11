@@ -32,6 +32,10 @@ inline constexpr char kMemoryEnabled[] = "caracol.memory.enabled";
 inline constexpr char kMemoryPaused[] = "caracol.memory.paused";
 // List of strings (host patterns), default empty. Never indexed.
 inline constexpr char kMemoryDenylist[] = "caracol.memory.denylist";
+// List of dicts {at (JS ms), question, answer, profile, sources: [{n, title,
+// url}]}, newest first, at most 50 (memory/ask_history.h). The previous
+// questions of chrome://caracol/ask. Not synced. Default empty.
+inline constexpr char kAskHistory[] = "caracol.ask.history";
 
 // Intelligence (registered by `intel`; types and defaults in
 // contracts/intelligence.md section 3).

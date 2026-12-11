@@ -290,6 +290,13 @@ UNWIND $urls AS u OPTIONAL MATCH (p:Page {url: u}) RETURN u AS url, p.hash AS ha
 MATCH (p:Page) WHERE p.lastSeen >= $since RETURN p.url AS url, p.title AS title, p.lastSeen AS lastSeen ORDER BY lastSeen DESC, url LIMIT $n
 ```
 
+### 6.7 Hydrate with the whole chunk (`chrome://caracol/ask`, 2026-12-11)
+Same as 6.4, but `snippet` is the whole best chunk (≤ `kChunkTargetChars`), because the chat
+model needs real text. Used when `SearchQuery::whole_chunk` is true; every other caller keeps 6.4.
+```cypher
+UNWIND $urls AS u MATCH (p:Page {url: u}) OPTIONAL MATCH (c:Chunk {id: $best[u]}) RETURN p.url AS url, p.title AS title, p.firstSeen AS firstSeen, p.lastSeen AS lastSeen, COUNT { MATCH (x:Visit)-[:OF]->(p) } AS visits, coalesce(c.text, '') AS snippet
+```
+
 ## 7. Forget and retention (one tx each)
 
 Forget a site (`$host` = `example.com`, `$dotHost` = `.example.com`; removes subdomains too):

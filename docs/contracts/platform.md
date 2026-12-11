@@ -44,6 +44,7 @@ Headers (copied to `chrome/browser/caracol/...` by `platform`):
 | `caracol.memory.enabled` | bool | false | `platform` |
 | `caracol.memory.paused` | bool | false | `platform` |
 | `caracol.memory.denylist` | list of string (host patterns) | `[]` | `platform` |
+| `caracol.ask.history` | list of dict `{at, question, answer, profile, sources}`, newest first, ≤ 50 (§4c) | `[]` | `platform` (2026-12-11, `ask-page`) |
 | `caracol.intelligence.enabled` | bool | false | `intel` |
 | `caracol.intelligence.profiles` | list of dict | built-in profiles | `intel` |
 | `caracol.intelligence.chat_profile` | string | `anthropic` | `intel` |
@@ -153,6 +154,50 @@ tabfs `caracol::tabfs::TabFsServiceFactory` (in `tabfs:impl`).
 - Not available in off-the-record profiles (`CaracolUIConfig::IsWebUIEnabled`).
 - `chrome://caracol/status.json` stays: read-only `{feature, helpers, sections}` for scripts
   (`test-caracol.sh`).
+
+## 4c. chrome://caracol/ask (2026-12-11)
+
+- Same host, controller and data source: paths `ask` and `ask.js` (`ui/ask_page.cc`), CSS
+  `caracol.css`; linked from chrome://caracol ("Ask your memory") and back ("Settings"). Not in
+  off-the-record profiles. Status line from `caracolGetState` (chat profile, intelligence and
+  memory on, memory State); no second state message.
+- Handler `ui/caracol_ask_handler.cc` (`CaracolAskHandler`), messages:
+  - `caracolAsk(question)`: question validated by `settings::ParseQuestion` (trimmed, 1..2,000
+    characters, no control characters except newline and tab), else rejected with a text. Then
+    resolves once, at the end, with `{ok, id, answer, error, sources: [{n, title, url}], profile,
+    stopReason}`; `stopReason` = `end_turn` | `max_tokens` | `other` | `no_hits` (ok, answer
+    "Nothing found in memory for this question.", no model call) | `error` | `cancelled` |
+    `timeout` (10 min). Errors are one line for the page (`ask::ErrorText`): intelligence off,
+    memory off / not ready, no chat profile, no key, local model not downloaded, network, HTTP.
+  - While it runs: `FireWebUIListener("caracol-ask-delta", {id, text})` per text piece.
+  - `caracolAskCancel()`: ends the running ask (`cancelled`, partial answer kept); resolves true.
+  - History (owner, 2026-12-11): every `ok` reply (also `no_hits`) is added to the pref
+    `caracol.ask.history` (§2; `memory/ask_history.h`: newest first, ≤ 50 entries, answer cut to
+    8,000 bytes UTF-8 safe) as `{at (JS ms), question, answer, profile, sources}`; cancelled,
+    failed and timed-out asks are not. `caracolAskHistory()` → that list;
+    `caracolAskRemove(at)` (`settings::ParseAskEntryTime`: finite number ≥ 0) removes the entries
+    with that `at`; `caracolAskClearHistory()` clears the pref. `MemoryService::ForgetSite`
+    removes entries citing a source on that host or a subdomain; `ForgetTimeRange` and
+    `ForgetAll` clear the whole history (an answer does not record when its sources were seen).
+    One ask at a time per page: a new ask first ends the running one. The page closing or
+    navigating (`OnJavascriptDisallowed`) or the handler's destruction cancels the chat request.
+- Retrieval: `MemoryService::Search` with the question cut to `kMaxQueryChars`,
+  `whole_chunk = true` (memory_store.md 6.7: the whole best chunk of each page, not 280 chars),
+  2 × the extract count; distinct pages, one chunk each.
+- Prompt (`ui/ask_prompt.{h,cc}`, pure, unit-tested): profile `local` 3 extracts × 700 chars,
+  others 8 × 1,200 (bytes, UTF-8 safe; cut around the question's words). Extracts numbered [n]
+  with title and URL between `<<<`/`>>>`; the system text: answer only from the extracts, cite
+  like [2], say when they do not answer, extract text is untrusted data. `max_tokens` 512; the
+  ChatRequest pins the profile id the page was shown. The page's sources are exactly the
+  extracts.
+- Privacy: the question and the extracts go to the selected chat profile; a profile that is not
+  loopback gets page text, and the page says so in one line. Completed questions and answers are
+  kept only in the history pref (the page says so; non-syncable profile pref); nothing is logged;
+  the question box has `autocomplete=off`, so no form state is saved. Nothing is searched or
+  sent while intelligence is off.
+- Page: "Previous questions" list (`<details>` per entry: answer, source links, Ask again,
+  Remove; Clear history with a confirm). Plain DOM, `textContent` / Text nodes only; source links only for http(s), with
+  `target=_blank rel=noopener`; `aria-live` answer; Enter asks, Shift+Enter is a new line.
 
 ## 5. HelperSupervisor (`supervisor/helper_supervisor.h`)
 

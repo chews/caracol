@@ -8,10 +8,10 @@ built from relate v1.5.0) on a background sequence: full-text, vector and graph 
 
 diff --git a/chrome/browser/caracol/memory/BUILD.gn b/chrome/browser/caracol/memory/BUILD.gn
 new file mode 100644
-index 0000000000..d538ae06ec
+index 0000000000..f56eecb84c
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/BUILD.gn
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,119 @@
 +# Copyright 2026 The Caracol Authors
 +# SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -21,6 +21,8 @@ index 0000000000..d538ae06ec
 +# caracol_unittests.
 +source_set("core") {
 +  sources = [
++    "ask_history.cc",
++    "ask_history.h",
 +    "memory_limits.h",
 +    "memory_policy.cc",
 +    "memory_policy.h",
@@ -99,6 +101,7 @@ index 0000000000..d538ae06ec
 +source_set("unit_tests") {
 +  testonly = true
 +  sources = [
++    "ask_history_unittest.cc",
 +    "memory_policy_unittest.cc",
 +    "memory_queries_unittest.cc",
 +    "memory_stale_writer_unittest.cc",
@@ -128,6 +131,219 @@ index 0000000000..d538ae06ec
 +  sources = [ "//third_party/caracol_prebuilt/librelate_ffi.dylib" ]
 +  outputs = [ "$root_out_dir/Libraries/{{source_file_part}}" ]
 +}
+diff --git a/chrome/browser/caracol/memory/ask_history.cc b/chrome/browser/caracol/memory/ask_history.cc
+new file mode 100644
+index 0000000000..35c235549b
+--- /dev/null
++++ b/chrome/browser/caracol/memory/ask_history.cc
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/memory/ask_history.h"
++
++#include <string>
++#include <utility>
++
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "url/gurl.h"
++
++namespace caracol::memory {
++
++namespace {
++
++bool CitesHost(const base::DictValue& entry, std::string_view host) {
++  const base::ListValue* sources = entry.FindList("sources");
++  if (!sources) {
++    return false;
++  }
++  for (const base::Value& source : *sources) {
++    const std::string* url =
++        source.is_dict() ? source.GetDict().FindString("url") : nullptr;
++    if (!url) {
++      continue;
++    }
++    const GURL page(*url);
++    const std::string_view page_host = page.host();
++    if (page_host == host ||
++        page_host.ends_with(base::StrCat({".", host}))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++base::ListValue AddAskEntry(base::ListValue history, base::DictValue entry) {
++  if (const std::string* answer = entry.FindString("answer");
++      answer && answer->size() > kAskHistoryMaxAnswer) {
++    entry.Set("answer", std::string(base::TruncateUTF8ToByteSize(
++                            *answer, kAskHistoryMaxAnswer)));
++  }
++  base::ListValue out;
++  out.Append(std::move(entry));
++  for (base::Value& old : history) {
++    if (out.size() >= kAskHistoryMaxEntries) {
++      break;
++    }
++    out.Append(std::move(old));
++  }
++  return out;
++}
++
++base::ListValue RemoveAskEntry(base::ListValue history, double at_ms) {
++  history.EraseIf([at_ms](const base::Value& entry) {
++    return entry.is_dict() &&
++           entry.GetDict().FindDouble("at").value_or(-1) == at_ms;
++  });
++  return history;
++}
++
++base::ListValue RemoveAskEntriesOfSite(base::ListValue history,
++                                       std::string_view host) {
++  history.EraseIf([host](const base::Value& entry) {
++    return !entry.is_dict() || CitesHost(entry.GetDict(), host);
++  });
++  return history;
++}
++
++}  // namespace caracol::memory
+diff --git a/chrome/browser/caracol/memory/ask_history.h b/chrome/browser/caracol/memory/ask_history.h
+new file mode 100644
+index 0000000000..ad6e317ccb
+--- /dev/null
++++ b/chrome/browser/caracol/memory/ask_history.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_MEMORY_ASK_HISTORY_H_
++#define CHROME_BROWSER_CARACOL_MEMORY_ASK_HISTORY_H_
++
++#include <cstddef>
++#include <string_view>
++
++#include "base/values.h"
++
++// The previous questions of chrome://caracol/ask: the pref
++// caracol.ask.history, a list of {at (JS ms), question, answer, profile,
++// sources: [{n, title, url}]}, newest first. It holds page text (answers and
++// titles), so memory's forget calls prune it too. Pure; tested in
++// caracol_unittests.
++namespace caracol::memory {
++
++inline constexpr size_t kAskHistoryMaxEntries = 50;
++// Answer bytes kept per entry (UTF-8 safe cut).
++inline constexpr size_t kAskHistoryMaxAnswer = 8000;
++
++// `entry` (its answer cut to kAskHistoryMaxAnswer) put first; the oldest
++// entries past kAskHistoryMaxEntries dropped.
++base::ListValue AddAskEntry(base::ListValue history, base::DictValue entry);
++
++// Without the entries whose `at` equals `at_ms`.
++base::ListValue RemoveAskEntry(base::ListValue history, double at_ms);
++
++// Without the entries that cite a source on `host` or one of its subdomains
++// (the rule of ForgetSite). Entries that are not dicts are dropped too.
++base::ListValue RemoveAskEntriesOfSite(base::ListValue history,
++                                       std::string_view host);
++
++}  // namespace caracol::memory
++
++#endif  // CHROME_BROWSER_CARACOL_MEMORY_ASK_HISTORY_H_
+diff --git a/chrome/browser/caracol/memory/ask_history_unittest.cc b/chrome/browser/caracol/memory/ask_history_unittest.cc
+new file mode 100644
+index 0000000000..131bdb810f
+--- /dev/null
++++ b/chrome/browser/caracol/memory/ask_history_unittest.cc
+@@ -0,0 +1,85 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/memory/ask_history.h"
++
++#include <string>
++#include <utility>
++
++#include "base/strings/string_util.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace caracol::memory {
++namespace {
++
++base::DictValue Entry(double at, std::string_view source_url) {
++  return base::DictValue()
++      .Set("at", at)
++      .Set("question", "q")
++      .Set("answer", "a")
++      .Set("profile", "p")
++      .Set("sources",
++           base::ListValue().Append(
++               base::DictValue().Set("n", 1).Set("title", "t").Set(
++                   "url", source_url)));
++}
++
++double At(const base::Value& entry) {
++  return entry.GetDict().FindDouble("at").value_or(-1);
++}
++
++TEST(CaracolAskHistoryTest, AddPutsNewestFirstAndCaps) {
++  base::ListValue history;
++  for (int i = 0; i < 60; ++i) {
++    history = AddAskEntry(std::move(history), Entry(i, "https://a.test/"));
++  }
++  ASSERT_EQ(history.size(), kAskHistoryMaxEntries);
++  EXPECT_EQ(At(history.front()), 59);
++  EXPECT_EQ(At(history.back()), 10);
++}
++
++TEST(CaracolAskHistoryTest, AddCutsALongAnswerUtf8Safe) {
++  std::string answer;
++  for (size_t i = 0; i < kAskHistoryMaxAnswer; ++i) {
++    answer += "é";  // Two bytes each.
++  }
++  base::ListValue history = AddAskEntry(
++      base::ListValue(), Entry(1, "https://a.test/").Set("answer", answer));
++  const std::string* kept = history.front().GetDict().FindString("answer");
++  ASSERT_TRUE(kept);
++  EXPECT_EQ(kept->size(), kAskHistoryMaxAnswer);
++  EXPECT_TRUE(base::IsStringUTF8(*kept));
++
++  history = AddAskEntry(base::ListValue(), Entry(2, "https://a.test/"));
++  EXPECT_EQ(*history.front().GetDict().FindString("answer"), "a");
++}
++
++TEST(CaracolAskHistoryTest, RemoveByTime) {
++  base::ListValue history;
++  history.Append(Entry(1, "https://a.test/"));
++  history.Append(Entry(2, "https://b.test/"));
++  history = RemoveAskEntry(std::move(history), 1);
++  ASSERT_EQ(history.size(), 1u);
++  EXPECT_EQ(At(history.front()), 2);
++  EXPECT_EQ(RemoveAskEntry(std::move(history), 7).size(), 1u);
++}
++
++TEST(CaracolAskHistoryTest, RemoveEntriesOfSite) {
++  base::ListValue history;
++  history.Append(Entry(1, "https://example.com/a"));
++  history.Append(Entry(2, "https://news.example.com/b"));
++  history.Append(Entry(3, "https://notexample.com/c"));
++  history.Append(Entry(4, "http://127.0.0.1:8080/ferry.html"));
++  history.Append(base::DictValue().Set("at", 5));  // No sources: kept.
++  history.Append("not a dict");                    // Dropped.
++  history = RemoveAskEntriesOfSite(std::move(history), "example.com");
++  ASSERT_EQ(history.size(), 3u);
++  EXPECT_EQ(At(history[0]), 3);
++  EXPECT_EQ(At(history[1]), 4);
++  EXPECT_EQ(At(history[2]), 5);
++  history = RemoveAskEntriesOfSite(std::move(history), "127.0.0.1");
++  ASSERT_EQ(history.size(), 2u);
++}
++
++}  // namespace
++}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_indexer.cc b/chrome/browser/caracol/memory/memory_indexer.cc
 new file mode 100644
 index 0000000000..f113b8f4a9
@@ -959,10 +1175,10 @@ index 0000000000..64ecd2a51e
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_queries.cc b/chrome/browser/caracol/memory/memory_queries.cc
 new file mode 100644
-index 0000000000..8351fcfc96
+index 0000000000..9f72325408
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_queries.cc
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,586 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1183,6 +1399,12 @@ index 0000000000..8351fcfc96
 +    "p.firstSeen AS firstSeen, p.lastSeen AS lastSeen, COUNT { MATCH "
 +    "(x:Visit)-[:OF]->(p) } AS visits, substring(coalesce(c.text, "
 +    "''), 0, 280) AS snippet";
++const char kHydrateWholeChunkQuery[] =
++    "UNWIND $urls AS u MATCH (p:Page {url: u}) OPTIONAL MATCH "
++    "(c:Chunk {id: $best[u]}) RETURN p.url AS url, p.title AS title, "
++    "p.firstSeen AS firstSeen, p.lastSeen AS lastSeen, COUNT { MATCH "
++    "(x:Visit)-[:OF]->(p) } AS visits, coalesce(c.text, '') AS "
++    "snippet";
 +const char kHashLookupQuery[] =
 +    "UNWIND $urls AS u OPTIONAL MATCH (p:Page {url: u}) RETURN u AS "
 +    "url, p.hash AS hash";
@@ -1545,10 +1767,10 @@ index 0000000000..8351fcfc96
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_queries.h b/chrome/browser/caracol/memory/memory_queries.h
 new file mode 100644
-index 0000000000..30c1863268
+index 0000000000..7e33bdfc35
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_queries.h
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,212 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1598,6 +1820,7 @@ index 0000000000..30c1863268
 +extern const char kChunkTextSearchQuery[];  // q, since, until, k, k4
 +extern const char kTitleSearchQuery[];      // q, since, until, k, k4
 +extern const char kHydrateQuery[];          // urls, best
++extern const char kHydrateWholeChunkQuery[];  // 6.7: urls, best
 +extern const char kHashLookupQuery[];       // urls -> [url, hash]
 +extern const char kRecentPagesQuery[];      // since, n
 +
@@ -2000,10 +2223,10 @@ index 0000000000..48caa2906d
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_service.cc b/chrome/browser/caracol/memory/memory_service.cc
 new file mode 100644
-index 0000000000..acc7315ab1
+index 0000000000..b03bf9e3db
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_service.cc
-@@ -0,0 +1,1166 @@
+@@ -0,0 +1,1176 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -2024,6 +2247,7 @@ index 0000000000..acc7315ab1
 +#include "chrome/browser/caracol/caracol_features.h"
 +#include "chrome/browser/caracol/caracol_paths.h"
 +#include "chrome/browser/caracol/intelligence/intelligence_service.h"
++#include "chrome/browser/caracol/memory/ask_history.h"
 +#include "chrome/browser/caracol/memory/memory_limits.h"
 +#include "chrome/browser/caracol/memory/memory_policy.h"
 +#include "chrome/browser/caracol/memory/memory_service_factory.h"
@@ -2955,7 +3179,7 @@ index 0000000000..acc7315ab1
 +    best.Set(page.url, page.best_chunk);
 +  }
 +  client_->Run(
-+      kHydrateQuery,
++      job->query.whole_chunk ? kHydrateWholeChunkQuery : kHydrateQuery,
 +      base::DictValue().Set("urls", std::move(urls)).Set("best",
 +                                                         std::move(best)),
 +      base::BindOnce(
@@ -3057,6 +3281,12 @@ index 0000000000..acc7315ab1
 +    std::move(done).Run(false, "not a host name");
 +    return;
 +  }
++  // Answers quote the site's pages: they go too, also while the store is off.
++  PrefService* pref_service = profile_->GetPrefs();
++  pref_service->SetList(
++      prefs::kAskHistory,
++      RemoveAskEntriesOfSite(pref_service->GetList(prefs::kAskHistory).Clone(),
++                             h));
 +  if (state_ != State::kReady) {
 +    std::move(done).Run(false, "memory is not running");
 +    return;
@@ -3081,6 +3311,8 @@ index 0000000000..acc7315ab1
 +    std::move(done).Run(false, "bad time range");
 +    return;
 +  }
++  // An answer does not record when its sources were seen: all answers go.
++  profile_->GetPrefs()->ClearPref(prefs::kAskHistory);
 +  if (state_ != State::kReady) {
 +    std::move(done).Run(false, "memory is not running");
 +    return;
@@ -3101,6 +3333,7 @@ index 0000000000..acc7315ab1
 +void MemoryService::ForgetAll(DoneCallback done) {
 +  done = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
 +      std::move(done), false, std::string(kStoppedError));
++  profile_->GetPrefs()->ClearPref(prefs::kAskHistory);
 +  // The store closes on blocking_runner_ before DeleteStore runs there.
 +  StopStore("forgetting everything");
 +  blocking_runner_->PostTaskAndReplyWithResult(
@@ -3172,10 +3405,10 @@ index 0000000000..acc7315ab1
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_service.h b/chrome/browser/caracol/memory/memory_service.h
 new file mode 100644
-index 0000000000..b4dcb66f3d
+index 0000000000..0f9dd895fb
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_service.h
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,211 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -3226,6 +3459,9 @@ index 0000000000..b4dcb66f3d
 +    base::Time since;            // Null: no lower bound.
 +    base::Time until;            // Null: no upper bound.
 +    int limit = 20;              // 1..kMaxResults.
++    // SearchResult::snippet is the whole best chunk (contract 6.7), not
++    // kSnippetChars: chrome://caracol/ask gives it to the chat model.
++    bool whole_chunk = false;
 +  };
 +
 +  using SearchResult = PageResult;
@@ -3261,6 +3497,8 @@ index 0000000000..b4dcb66f3d
 +  void RecentPages(base::Time since, int limit, SearchCallback done);
 +
 +  // Contract section 7. `host` like "example.com" (also removes subdomains).
++  // Each also prunes the ask history (caracol.ask.history): ForgetSite the
++  // entries citing that site, the other two all entries.
 +  void ForgetSite(const std::string& host, DoneCallback done);
 +  void ForgetTimeRange(base::Time from, base::Time to, DoneCallback done);
 +  // Closes the store, deletes its folder, starts again if enabled.

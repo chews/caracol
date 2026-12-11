@@ -70,9 +70,13 @@ BAD = {
                            ["a", "b"], [-1, 5]],
     "caracolSearchMemory": [[], [1], ["x\u0001y"], ["q", "a"], ["q", -5],
                             ["q", None, "z"], ["q" * 100000]],
+    "caracolAsk": [[], [1], [None], [""], [" \n\t "], ["a\u0001b"], ["a\rb"],
+                   ["q" * 2001], [["q"]]],
+    "caracolAskRemove": [[], ["1"], [-1], [None], [[1]], [{}]],
 }
 # These take no input. They must answer (not hang) and change nothing.
-NO_INPUT = ["caracolGetState", "caracolStartReembed"]
+NO_INPUT = ["caracolGetState", "caracolStartReembed", "caracolAskCancel",
+            "caracolAskHistory", "caracolAskClearHistory"]
 
 
 def stable(state):
