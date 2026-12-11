@@ -145,6 +145,8 @@ steps itself.
 | `docs/MANUAL.md` | User manual: switches, data locations, limits |
 | `docs/contracts/` | Design notes written during development (some refer to lab material that is not published) |
 | `tests/` | Live acceptance checks for a built app (`tests/live/README.md`) |
+| `tools/` | History export, filter and the Hacker News importer for a memory graph |
+| `graph/` | A sample memory graph: 4,721 pages, 23,765 chunks with vectors ([graph/README.md](graph/README.md)) |
 | `licenses/` | Licence texts and [NOTICE.md](licenses/NOTICE.md) |
 
 ## Licence
@@ -156,5 +158,7 @@ steps itself.
 - relate (fetched and built from tag v1.5.0) and rullama-framework (fetched at a
   pinned commit): Apache-2.0.
 - FUSE-T and macFUSE are not bundled.
+- The page text in the sample graph (`graph/`) belongs to its authors and
+  publishers. It is not covered by the AGPL licence ([graph/README.md](graph/README.md)).
 
 Details: [licenses/NOTICE.md](licenses/NOTICE.md).
