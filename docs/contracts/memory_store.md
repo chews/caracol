@@ -1,6 +1,6 @@
 # Contract: memory store (owner: `memory`)
 
-Status: published 2026-12-07. Changes go through `lead`. `python3 helpers/memory-lab/contract_check.py` runs every statement below against a fresh store and asserts its effect (35 checks, all pass). Every statement and every HTTP shape
+Status: published 2026-12-07. Changes go through `lead`. `python3 helpers/memory-lab/contract_check.py` runs every statement below against a fresh store and asserts its effect (47 checks, all pass; §11 added 2026-12-11). Every statement and every HTTP shape
 below was run against `relate 1.5.0` (`~/.local/bin/relate --version`) in
 `helpers/memory-lab/` on 2026-12-07. Limits marked *(lab)* are replaced by measured values
 when the lab reports (see §9).
@@ -417,3 +417,40 @@ a host name and also covers its subdomains: `example.com` blocks `example.com` a
 Not stored, ever: off-the-record profiles
 (no service exists for them), non-http(s) URLs, denylisted hosts (host or any subdomain), pages
 loaded while paused, pages with HTTP error status, and main frames only (no subframes).
+
+## 11. Graph explorer reads (`chrome://caracol/ask`, 2026-12-11; owner `gx-queries`)
+
+`MemoryService::GraphOverview/GraphSite/GraphRelated` (contract `graph_explorer.md` §2–§3) run
+these as auto-commit reads, in this order, and shape the rows in pure functions
+(`memory_graph.{h,cc}`, tests in `memory_graph_unittest.cc`) into the message results. Limits are literals (contract: 200 sites,
+100 pages, 12 related, 12 linked). No new index: every statement starts at an index seek
+(`site_host`, `page_url`) or a label scan; `EXPLAIN` gives no notification (relate 1.5.0).
+
+Overview (two statements: totals, then sites by page count; `lastSeen` = newest page of the site):
+```cypher
+RETURN COUNT { MATCH (p:Page) } AS pages, COUNT { MATCH (s:Site) } AS sites, COUNT { MATCH (c:Chunk) } AS chunks
+MATCH (s:Site)<-[:ON_SITE]-(p:Page) WITH s, count(p) AS pages, max(p.lastSeen) AS lastSeen RETURN s.host AS host, pages, lastSeen ORDER BY pages DESC, host LIMIT 200
+```
+Pages of one site (`$host` exactly as `Site.host`), newest first; `total` (on every row) gives
+`more = total - rows`. An unknown host gives no rows (an empty site, not an error):
+```cypher
+MATCH (s:Site {host: $host}) WITH s, COUNT { MATCH (s)<-[:ON_SITE]-(:Page) } AS total MATCH (s)<-[:ON_SITE]-(p:Page) WITH p, total ORDER BY p.lastSeen DESC, p.url LIMIT 100 RETURN p.url AS url, p.title AS title, p.lastSeen AS lastSeen, COUNT { MATCH (x:Visit)-[:OF]->(p) } AS visits, total
+```
+Related to one page (`$url` = `NormalizePageUrl` of the request): (1) the page itself, no row =
+"not in memory" and (2), (3) do not run; (2) vector neighbours: each stored chunk vector of the
+page is a query (40 hits each), hits are grouped by page with the best score, the page itself
+is left out; the score is relate's rebounded cosine in `[0,1]` as it is; a page without vectors
+gets no rows; (3) visit-chain neighbours: pages of the visits one `NEXT` step after (`next`) or
+before (`prev`) any visit of the page, the page itself left out, one row per page (`next` when
+the page is both), newest link first:
+```cypher
+MATCH (p:Page {url: $url}) OPTIONAL MATCH (p)-[:ON_SITE]->(s:Site) RETURN p.url AS url, p.title AS title, s.host AS host, p.lastSeen AS lastSeen, COUNT { MATCH (x:Visit)-[:OF]->(p) } AS visits, p.textLen AS textLen
+MATCH (p:Page {url: $url})-[:HAS_CHUNK]->(q:Chunk) WHERE q.embedding IS NOT NULL MATCH (c:Chunk) SEARCH c IN (VECTOR INDEX chunk_embedding FOR q.embedding LIMIT 40) SCORE AS s MATCH (o:Page)-[:HAS_CHUNK]->(c) WHERE o <> p WITH o, max(s) AS score OPTIONAL MATCH (o)-[:ON_SITE]->(t:Site) RETURN o.url AS url, o.title AS title, t.host AS host, score ORDER BY score DESC, url LIMIT 12
+MATCH (p:Page {url: $url})<-[:OF]-(v:Visit)-[r:NEXT]-(w:Visit)-[:OF]->(o:Page) WHERE o <> p WITH o, max(w.at) AS at, collect(DISTINCT CASE WHEN startNode(r) = v THEN 'next' ELSE 'prev' END) AS dirs OPTIONAL MATCH (o)-[:ON_SITE]->(t:Site) RETURN o.url AS url, o.title AS title, t.host AS host, CASE WHEN 'next' IN dirs THEN 'next' ELSE 'prev' END AS dir ORDER BY at DESC, url LIMIT 12
+```
+Measured 2026-12-11 with `relate query --read-only=live` and `.timer on`, 5 runs each, on the
+full history store (8,740 pages, 2,543 sites, 39,648 chunks, 11,410 visits, 9,336 NEXT) with the
+largest site (2,443 pages) and the pages with the most visits (22) and the most chunks (6):
+overview 18–45 ms (totals 11–33 + sites 5–22), site 3–11 ms (100 rows), related 19–84 ms
+(page 0.0–0.3, vector 19–83, linked 0.0–1.1). Budgets (`graph_explorer.md` §3): 150 / 150 /
+400 ms. Every statement is also bounded by the 15 s store timeout.

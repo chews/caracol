@@ -121,6 +121,29 @@ alone (no conversation).
   kept answer. Nothing is logged. Nothing is sent while intelligence is off. Not available in
   private windows.
 
+#### Graph explorer
+
+The right part of chrome://caracol/ask ("Memory graph") shows your memory as a graph. It needs
+memory on (not intelligence) and reads only the memory store on this Mac.
+
+| Do this | Result |
+|---|---|
+| Open the page, or "Sites" | The 200 sites with the most pages. A larger circle has more pages. |
+| Double-click a site (or Enter in the list) | Its newest 100 pages appear around it. |
+| Double-click a page | Pages near it by meaning (up to 12) and pages you visited just before or after it in the same tab (up to 12, arrows). |
+| "Find pages" | A memory search; the hits go into the graph and the first is selected. |
+| Ask a question | The question and its numbered sources are added and highlighted. Click "[n]" or open a previous question to show them again. |
+| Select a node | The panel shows title, link (opens a new tab), site, last seen, visits; "Show related", "Open site", "Ask about this page", "Remove from view". |
+
+- Drag the background to move, the wheel or a trackpad pinch (or + − Fit) to zoom; drag a node to
+  pin it. Keyboard: Tab to the "In view" list, arrows to move, Enter to open, Delete to remove.
+- At most 600 nodes; older nodes that are not pinned, selected or highlighted go first.
+  "Clear view" starts again from the sites. The view is not saved.
+- With an answer shown, the rest of the graph is dimmed. With "Reduce motion" on (macOS
+  Accessibility), nothing glides: the graph jumps to its new layout.
+- Pages without text vectors (title-only visits, or before re-embedding) show no "related" pages.
+- Nothing is loaded from the network; titles and links are shown as text.
+
 ## 4. Where the data is, and how to delete it
 
 `<profile>` is `~/Library/Application Support/Caracol/Default` (other profiles: `Profile 1`,

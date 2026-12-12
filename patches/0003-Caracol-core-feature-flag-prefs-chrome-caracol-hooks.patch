@@ -1784,10 +1784,10 @@ index 0000000000..696a4bf6c9
 +}  // namespace caracol
 diff --git a/chrome/browser/caracol/ui/BUILD.gn b/chrome/browser/caracol/ui/BUILD.gn
 new file mode 100644
-index 0000000000..152e4f53b7
+index 0000000000..79bf65db8d
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/BUILD.gn
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,86 @@
 +# Copyright 2026 The Caracol Authors
 +# SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1800,6 +1800,7 @@ index 0000000000..152e4f53b7
 +  public_deps = [
 +    "//base",
 +    "//chrome/browser/caracol/intelligence:wire",
++    "//url",
 +  ]
 +  deps = [
 +    "//chrome/browser/caracol:features",
@@ -1826,12 +1827,18 @@ index 0000000000..152e4f53b7
 +    "ask_page.h",
 +    "caracol_ask_handler.cc",
 +    "caracol_ask_handler.h",
++    "caracol_graph_handler.cc",
++    "caracol_graph_handler.h",
 +    "caracol_page.cc",
 +    "caracol_page.h",
 +    "caracol_settings_handler.cc",
 +    "caracol_settings_handler.h",
 +    "caracol_ui.cc",
 +    "caracol_ui.h",
++    "graph_model_js.cc",
++    "graph_model_js.h",
++    "graph_view_js.cc",
++    "graph_view_js.h",
 +  ]
 +  public_deps = [ "//content/public/browser" ]
 +  deps = [
@@ -1848,6 +1855,7 @@ index 0000000000..152e4f53b7
 +    "//components/prefs",
 +    "//content/public/common",
 +    "//ui/base",
++    "//url",
 +  ]
 +}
 +
@@ -1863,14 +1871,15 @@ index 0000000000..152e4f53b7
 +    "//base",
 +    "//chrome/browser/caracol:features",
 +    "//testing/gtest",
++    "//url",
 +  ]
 +}
 diff --git a/chrome/browser/caracol/ui/ask_page.cc b/chrome/browser/caracol/ui/ask_page.cc
 new file mode 100644
-index 0000000000..117704f07d
+index 0000000000..72a0f898b9
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/ask_page.cc
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,776 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1882,22 +1891,29 @@ index 0000000000..117704f07d
 +<html lang="en">
 +<head>
 +<meta charset="utf-8">
++<meta name="viewport" content="width=device-width">
 +<title>Ask · Caracol</title>
 +<link rel="stylesheet" href="caracol.css">
 +<script type="module" src="ask.js"></script>
 +</head>
-+<body>
-+<h1><img src="logo.png" alt="" width="64" height="64"> Ask your memory</h1>
++<body class="ask">
++<header class="top">
++<h1><img src="logo.png" alt="" width="32" height="32"> Ask your memory</h1>
 +<nav><a href="./">Settings</a></nav>
++</header>
++<main class="layout">
++<section class="ask-col" aria-label="Ask">
 +<p id="status" class="note" role="status"></p>
 +<p id="privacy" class="warning" hidden></p>
 +<label for="question">Question about pages you visited</label>
 +<textarea id="question" maxlength="2000" autocomplete="off"
 +    aria-describedby="keys"></textarea>
-+<p id="keys" class="note">Enter asks; Shift+Enter starts a new line.</p>
-+<button id="ask">Ask</button>
++<div class="ask-row">
++<button id="ask" class="primary">Ask</button>
 +<button id="stop" disabled>Stop</button>
 +<span id="progress" class="note"></span> <span id="elapsed" class="note"></span>
++</div>
++<p id="keys" class="note">Enter asks; Shift+Enter starts a new line.</p>
 +<h2>Answer</h2>
 +<div id="answer" aria-live="polite"></div>
 +<p id="error" class="error" role="alert"></p>
@@ -1908,11 +1924,74 @@ index 0000000000..117704f07d
 +(last 50). Clear history removes them.</p>
 +<button id="clear-history">Clear history</button>
 +<div id="history"></div>
++</section>
++<section id="explorer" aria-labelledby="gx-heading">
++<div class="gx-bar">
++<h2 id="gx-heading">Memory graph <span id="gx-totals"></span></h2>
++<form id="gx-find-form" role="search">
++<input id="gx-query" type="search" placeholder="Find pages" maxlength="500"
++    autocomplete="off" aria-label="Find pages in memory" disabled>
++<button id="gx-find" disabled>Find</button>
++</form>
++<div class="gx-tools" role="group" aria-label="View">
++<button id="gx-sites" type="button" disabled>Sites</button>
++<button id="gx-zoom-out" type="button" aria-label="Zoom out" disabled>−</button>
++<button id="gx-zoom-in" type="button" aria-label="Zoom in" disabled>+</button>
++<button id="gx-fit" type="button" disabled>Fit</button>
++<button id="gx-clear" type="button" disabled>Clear view</button>
++</div>
++</div>
++<div class="gx-stage">
++<div class="gx-canvas-box">
++<canvas id="gx-canvas" aria-hidden="true"></canvas>
++<div id="gx-message" class="note" hidden><span id="gx-message-text"></span>
++<button id="gx-retry" type="button" hidden>Retry</button></div>
++</div>
++<aside id="gx-panel" aria-label="Graph nodes">
++<div id="gx-detail">
++<p id="gx-node-empty" class="note">Select a node to see it here. Double-click
++a site to show its pages, a page to show related pages.</p>
++<div id="gx-node" hidden>
++<p id="gx-node-kind" class="note"></p>
++<h3 id="gx-node-title"></h3>
++<a id="gx-node-link" target="_blank" rel="noopener"></a>
++<dl>
++<div><dt>Site</dt><dd id="gx-node-site"></dd></div>
++<div><dt>Pages</dt><dd id="gx-node-pages"></dd></div>
++<div><dt>Last seen</dt><dd id="gx-node-seen"></dd></div>
++<div><dt>Visits</dt><dd id="gx-node-visits"></dd></div>
++</dl>
++<div class="gx-actions">
++<button id="gx-related" type="button">Show related</button>
++<button id="gx-open-site" type="button">Open site</button>
++<button id="gx-ask-about" type="button">Ask about this page</button>
++<button id="gx-remove" type="button">Remove from view</button>
++</div>
++</div>
++</div>
++<h3 id="gx-list-label">In view <span id="gx-count"></span></h3>
++<ul id="gx-list" role="listbox" tabindex="0"
++    aria-labelledby="gx-list-label"></ul>
++</aside>
++</div>
++<div class="gx-foot">
++<p id="gx-legend"><span class="lg lg-site">site</span>
++<span class="lg lg-page">page (colour by site)</span>
++<span class="lg lg-question">question</span>
++<span class="lg lg-related">related</span>
++<span class="lg lg-nav">visited next</span>
++<span class="lg lg-source">source</span></p>
++<p id="gx-status" role="status"></p>
++</div>
++</section>
++</main>
 +</body>
 +</html>
 +)CARACOL";
 +
 +// DOM is written with textContent / Text nodes only; no HTML from data.
++// The explorer (graph_model.js, graph_view.js) is loaded with import(): if it
++// or its messages fail, asking still works.
 +const char kAskPageJs[] = R"CARACOL(
 +import {addWebUiListener, sendWithPromise} from 'chrome://resources/js/cr.js';
 +
@@ -1927,6 +2006,8 @@ index 0000000000..117704f07d
 +let newest = 0;
 +let started = 0;
 +let ticker = 0;
++// The shown answer: {qid, question, sources}, for its source numbers.
++let current = null;
 +
 +function el(tag, props = {}, ...children) {
 +  const node = Object.assign(document.createElement(tag), props);
@@ -1986,30 +2067,41 @@ index 0000000000..117704f07d
 +  }
 +}
 +
-+// One numbered source; a link only for http(s).
-+function sourceItem(source) {
++const isWeb = url => /^https?:\/\//i.test(url);
++
++// One numbered source; a link only for http(s). The number shows the page in
++// the graph.
++function sourceItem(source, context) {
 +  const title = source.title || source.url;
-+  return el('li', {}, `[${source.n}] `,
-+      /^https?:\/\//i.test(source.url) ?
++  return el('li', {},
++      el('button', {className: 'src-n', textContent: `[${source.n}]`,
++                    title: 'Show in the graph',
++                    onclick: () => showSource(context, source.n)}),
++      ' ',
++      isWeb(source.url) ?
 +          el('a', {href: source.url, target: '_blank', rel: 'noopener',
 +                   textContent: title}) :
 +          title,
 +      el('div', {className: 'note url', textContent: source.url}));
 +}
 +
-+function renderSources(sources) {
-+  $('sources').replaceChildren(...sources.map(sourceItem));
++function renderSources(context) {
++  $('sources').replaceChildren(
++      ...context.sources.map(s => sourceItem(s, context)));
 +}
 +
 +// ---------------------------------------------------------------- History
 +
 +function historyEntry(entry) {
 +  const when = new Date(entry.at).toLocaleString();
-+  return el('details', {},
++  const context = {qid: `q:h${entry.at}`, question: entry.question,
++                   sources: entry.sources || []};
++  const details = el('details', {},
 +      el('summary', {textContent: `${when}: ${entry.question} ` +
 +                                  `(${entry.profile})`}),
 +      el('div', {className: 'old-answer', textContent: entry.answer}),
-+      el('ul', {className: 'sources'}, ...(entry.sources || []).map(sourceItem)),
++      el('ul', {className: 'sources'},
++         ...context.sources.map(s => sourceItem(s, context))),
 +      el('button', {textContent: 'Ask again', onclick: () => {
 +        question.value = entry.question;
 +        question.focus();
@@ -2018,6 +2110,8 @@ index 0000000000..117704f07d
 +        await call('caracolAskRemove', entry.at);
 +        loadHistory();
 +      }}));
++  details.addEventListener('toggle', () => details.open && showAnswer(context));
++  return details;
 +}
 +
 +async function call(message, ...args) {
@@ -2053,6 +2147,7 @@ index 0000000000..117704f07d
 +  const mine = ++newest;
 +  ++open;
 +  answer.textContent = '';
++  current = null;
 +  $('sources').replaceChildren();
 +  line('error', '');
 +  line('progress', localProfile ?
@@ -2076,9 +2171,13 @@ index 0000000000..117704f07d
 +  if (reply.answer) {
 +    answer.textContent = reply.answer;
 +  }
-+  renderSources(reply.sources || []);
++  answer.normalize();  // One text node, so a click finds a whole "[n]".
++  current = {qid: `q:${reply.id ?? mine}`, question: text,
++             sources: reply.sources || []};
++  renderSources(current);
 +  if (reply.ok) {
 +    loadHistory();
++    showAnswer(current);
 +    line('progress', reply.stopReason === 'no_hits' ? `Done in ${took} s.` :
 +        `Answered by ${reply.profile} in ${took} s.` +
 +        (reply.stopReason === 'max_tokens' ?
@@ -2105,6 +2204,18 @@ index 0000000000..117704f07d
 +  answer.append(delta.text);
 +});
 +
++// A click on "[n]" in the answer text shows source n (the answer stays text).
++answer.addEventListener('click', event => {
++  const at = document.caretPositionFromPoint?.(event.clientX, event.clientY);
++  if (!current || !at || at.offsetNode.nodeType !== Node.TEXT_NODE) return;
++  for (const m of at.offsetNode.data.matchAll(/\[(\d+)\]/g)) {
++    if (at.offset >= m.index && at.offset <= m.index + m[0].length) {
++      showSource(current, Number(m[1]));
++      return;
++    }
++  }
++});
++
 +question.addEventListener('keydown', event => {
 +  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
 +    event.preventDefault();
@@ -2117,6 +2228,431 @@ index 0000000000..117704f07d
 +loadState();
 +loadHistory();
 +question.focus();
++
++// ------------------------------------------- Graph: message -> nodes, edges
++// Pure; exported for the harness. Shapes: contract graph_explorer.md §2, §4.1.
++
++export function hostOf(url) {
++  try {
++    return new URL(url).hostname;
++  } catch {
++    return '';
++  }
++}
++
++// size only when known: a merge keeps the size it has otherwise.
++function node(id, kind, label, size, data) {
++  return Number.isFinite(size) ? {id, kind, label, size, data} :
++                                 {id, kind, label, data};
++}
++const siteId = host => `site:${host}`;
++const pageId = url => `page:${url}`;
++const siteNode = (host, pages, data = {host}) =>
++    node(siteId(host), 'site', host, pages, data);
++const pageNode = page =>
++    node(pageId(page.url), 'page', page.title || page.url, page.visits, page);
++const edge = (source, target, kind, weight = 1) =>
++    ({source, target, kind, weight});
++const onSite = (url, host) => edge(pageId(url), siteId(host), 'on-site');
++
++export function graphFromOverview(result) {
++  return {nodes: result.sites.map(s => siteNode(s.host, s.pages, s)),
++          edges: []};
++}
++
++export function graphFromSite(result) {
++  const pages = result.pages.map(p => ({...p, host: result.host}));
++  return {nodes: [siteNode(result.host), ...pages.map(pageNode)],
++          edges: pages.map(p => onSite(p.url, result.host))};
++}
++
++export function graphFromRelated(result) {
++  const page = result.page;
++  const id = pageId(page.url);
++  const nodes = [pageNode(page), siteNode(page.host)];
++  const edges = [onSite(page.url, page.host)];
++  for (const other of result.related) {
++    nodes.push(pageNode(other));
++    edges.push(edge(id, pageId(other.url), 'related', other.score));
++  }
++  for (const other of result.linked) {
++    nodes.push(pageNode(other));
++    edges.push(other.dir === 'prev' ? edge(pageId(other.url), id, 'nav') :
++                                      edge(id, pageId(other.url), 'nav'));
++  }
++  return {nodes, edges};
++}
++
++// caracolSearchMemory hits: [{title, url, last_seen, visits, snippet}].
++export function graphFromSearch(results) {
++  const nodes = [];
++  const edges = [];
++  for (const r of results) {
++    const host = hostOf(r.url);
++    nodes.push(pageNode({url: r.url, title: r.title, host,
++                         lastSeen: r.last_seen, visits: r.visits}));
++    if (host) {
++      nodes.push(siteNode(host));
++      edges.push(onSite(r.url, host));
++    }
++  }
++  return {nodes, edges};
++}
++
++// An answer: its question node, its source pages, 'source' edges; numbers
++// maps page id -> source number.
++export function graphFromAnswer(qid, text, sources) {
++  const label = text.length > 60 ? text.slice(0, 59) + '…' : text;
++  const nodes = [node(qid, 'question', label, 1, {question: text, sources})];
++  const edges = [];
++  const numbers = new Map();
++  for (const s of sources) {
++    const id = pageId(s.url);
++    nodes.push(node(id, 'page', s.title || s.url, undefined,
++                    {url: s.url, title: s.title, host: hostOf(s.url)}));
++    edges.push(edge(qid, id, 'source'));
++    numbers.set(id, s.n);
++  }
++  return {nodes, edges, numbers};
++}
++
++// ------------------------------------------------------- Graph: the explorer
++
++const EMPTY = 'Nothing in memory yet. Pages you visit appear here once ' +
++              'memory has read them.';
++const KINDS = {question: 'Question', site: 'Site', page: 'Page'};
++const ORDER = {question: 0, site: 1, page: 2};
++let graph = null;  // {model, view} once the modules load.
++let selected = null;
++let highlighted = [];
++let retry = null;
++let generation = 0;  // Bumped by Clear view: older replies are dropped.
++const listItems = new Map();  // node id -> <li>
++
++function graphSay(text) {
++  line('gx-status', text);
++}
++
++function showMessage(text, kind = 'note', again = null) {
++  $('gx-message').hidden = !text;
++  $('gx-message').className = kind;
++  line('gx-message-text', text);
++  retry = again;
++  $('gx-retry').hidden = !again;
++}
++
++const count = n => Number(n).toLocaleString();
++const plural = (n, word) => `${count(n)} ${word}${n === 1 ? '' : 's'}`;
++
++// One explorer message: a loading line, then `apply`, or the error line with
++// Retry.
++async function fetchGraph(loading, message, args, apply) {
++  if (!graph) return;
++  const mine = generation;
++  showMessage(loading);
++  let result;
++  try {
++    result = await sendWithPromise(message, ...args);
++  } catch (error) {
++    if (mine === generation) {
++      showMessage(String(error), 'error',
++                  () => fetchGraph(loading, message, args, apply));
++    }
++    return;
++  }
++  if (mine !== generation) return;
++  showMessage('');
++  apply(result);
++}
++
++function protect() {
++  graph.model.protect([selected, ...highlighted].filter(Boolean));
++}
++
++// After any model change: view, list, panel.
++function changed() {
++  if (selected && !graph.model.get(selected)) {
++    selected = null;
++    graph.view.setSelected(null);
++  }
++  graph.view.refresh();
++  renderList();
++  renderPanel();
++}
++
++function add(data, near) {
++  protect();
++  graph.model.merge(data, {near});
++  changed();
++}
++
++function select(id, fromPage) {
++  selected = id && graph.model.get(id) ? id : null;
++  if (fromPage) {
++    graph.view.setSelected(selected);
++    if (selected) graph.view.focus(selected);
++  }
++  protect();
++  renderPanel();
++  markList();
++}
++
++function showSites(clear) {
++  if (clear) {
++    ++generation;
++    graph.model.clear();
++    highlighted = [];
++    graph.view.setHighlight([], {numbers: new Map()});
++    changed();
++  }
++  fetchGraph('Loading sites…', 'caracolGraphOverview', [], result => {
++    const t = result.totals;
++    line('gx-totals', t && t.pages ?
++        `${plural(t.pages, 'page')} on ${plural(t.sites, 'site')}` : '');
++    if (!result.sites.length) {
++      showMessage(EMPTY);
++      graphSay(EMPTY);
++      return;
++    }
++    add(graphFromOverview(result), null);
++    graph.model.settle(120);
++    graph.view.fit();
++    graphSay(plural(result.sites.length, 'site'));
++  });
++}
++
++function openSite(host) {
++  fetchGraph(`Opening ${host}…`, 'caracolGraphSite', [host], result => {
++    add(graphFromSite(result), siteId(host));
++    select(siteId(host), true);
++    graphSay(!result.pages.length ? `No pages of ${host} in memory.` :
++             `${plural(result.pages.length, 'page')} of ${host} added` +
++             (result.more ? `; ${count(result.more)} more not shown` : ''));
++  });
++}
++
++function openRelated(url) {
++  fetchGraph('Finding related pages…', 'caracolGraphRelated', [url],
++             result => {
++    add(graphFromRelated(result), pageId(url));
++    select(pageId(url), true);
++    graphSay(`${count(result.related.length)} related pages added` +
++             (result.linked.length ?
++                  `, ${count(result.linked.length)} visited before or after` :
++                  ''));
++  });
++}
++
++function find(text) {
++  fetchGraph(`Finding “${text}”…`, 'caracolSearchMemory', [text, null, null],
++             results => {
++    if (!results.length) {
++      graphSay(`Nothing found for “${text}”.`);
++      return;
++    }
++    add(graphFromSearch(results), null);
++    select(pageId(results[0].url), true);
++    graphSay(`${plural(results.length, 'page')} found`);
++  });
++}
++
++// An answer's question and sources: added, highlighted with their numbers,
++// brought into view.
++function showAnswer(context) {
++  if (!graph || !context.sources.length) return;
++  const data = graphFromAnswer(context.qid, context.question, context.sources);
++  highlighted = [context.qid, ...data.numbers.keys()];
++  add(data, null);
++  graph.view.setHighlight(highlighted, {numbers: data.numbers});
++  graph.view.focus(context.qid);
++  graphSay(`${plural(context.sources.length, 'source')} added`);
++}
++
++function showSource(context, n) {
++  const source = context.sources.find(s => s.n === n);
++  if (!graph || !source) return;
++  showAnswer(context);
++  select(pageId(source.url), true);
++  $('explorer').scrollIntoView({block: 'nearest'});
++}
++
++function openNode(n) {
++  if (!n) return;
++  if (n.kind === 'site') {
++    openSite(n.data.host);
++  } else if (n.kind === 'page') {
++    openRelated(n.data.url);
++  } else {
++    showAnswer({qid: n.id, question: n.data.question,
++                sources: n.data.sources});
++  }
++}
++
++function removeNode(id, next) {
++  graph.model.remove(id);
++  highlighted = highlighted.filter(h => h !== id);
++  changed();
++  if (next && graph.model.get(next)) select(next, true);
++}
++
++// ------------------------------------------------- Graph: panel and list
++
++function field(id, value) {
++  const known = value !== undefined && value !== null && value !== '';
++  line(id, known ? String(value) : '');
++  $(id).parentElement.hidden = !known;
++}
++
++function renderPanel() {
++  const n = selected && graph.model.get(selected);
++  $('gx-node-empty').hidden = !!n;
++  $('gx-node').hidden = !n;
++  if (!n) return;
++  const d = n.data || {};
++  const page = n.kind === 'page';
++  line('gx-node-kind', KINDS[n.kind]);
++  line('gx-node-title', page ? d.title || d.url :
++                        n.kind === 'site' ? d.host : d.question);
++  const link = $('gx-node-link');
++  link.hidden = !page;
++  link.textContent = page ? d.url : '';
++  if (page && isWeb(d.url)) {
++    link.href = d.url;
++  } else {
++    link.removeAttribute('href');
++  }
++  field('gx-node-site', page ? d.host || hostOf(d.url) : '');
++  field('gx-node-pages', n.kind === 'site' ? d.pages : '');
++  field('gx-node-seen', d.lastSeen ? new Date(d.lastSeen).toLocaleString() :
++                                     '');
++  field('gx-node-visits', page ? d.visits : '');
++  $('gx-related').hidden = !page;
++  $('gx-open-site').hidden = n.kind === 'question' ||
++                             (page && !(d.host || hostOf(d.url)));
++  $('gx-ask-about').hidden = !page;
++}
++
++function renderList() {
++  const list = $('gx-list');
++  const nodes = [...graph.model.nodes].sort((a, b) =>
++      ORDER[a.kind] - ORDER[b.kind] || a.label.localeCompare(b.label));
++  listItems.clear();
++  list.replaceChildren(...nodes.map((n, i) => {
++    const li = el('li', {id: `gx-opt-${i}`},
++                  el('span', {className: 'kind', textContent: n.kind + ' '}),
++                  n.label);
++    li.setAttribute('role', 'option');
++    li.dataset.id = n.id;
++    li.dataset.kind = n.kind;
++    listItems.set(n.id, li);
++    return li;
++  }));
++  line('gx-count', `(${count(nodes.length)})`);
++  markList();
++}
++
++function markList() {
++  const list = $('gx-list');
++  for (const li of list.querySelectorAll('[aria-selected="true"]')) {
++    li.setAttribute('aria-selected', 'false');
++  }
++  const li = selected && listItems.get(selected);
++  if (li) {
++    li.setAttribute('aria-selected', 'true');
++    list.setAttribute('aria-activedescendant', li.id);
++    li.scrollIntoView({block: 'nearest'});
++  } else {
++    list.removeAttribute('aria-activedescendant');
++  }
++}
++
++function listKey(event) {
++  const items = [...$('gx-list').children];
++  let i = items.findIndex(li => li.dataset.id === selected);
++  switch (event.key) {
++    case 'ArrowDown': i = Math.min(i + 1, items.length - 1); break;
++    case 'ArrowUp': i = Math.max(i - 1, 0); break;
++    case 'Home': i = 0; break;
++    case 'End': i = items.length - 1; break;
++    case 'Enter':
++      event.preventDefault();
++      openNode(selected && graph.model.get(selected));
++      return;
++    case 'Delete':
++    case 'Backspace':
++      event.preventDefault();
++      if (selected) {
++        removeNode(selected, (items[i + 1] || items[i - 1])?.dataset.id);
++      }
++      return;
++    default:
++      return;
++  }
++  event.preventDefault();
++  if (items[i]) select(items[i].dataset.id, true);
++}
++
++async function startGraph() {
++  try {
++    const [{GraphModel}, {GraphView}] = await Promise.all(
++        [import('./graph_model.js'), import('./graph_view.js')]);
++    const model = new GraphModel({maxNodes: 600});
++    const view = new GraphView($('gx-canvas'), model, {
++      onSelect: n => select(n ? n.id : null, false),
++      onOpen: openNode,
++      onHover: () => {},
++    });
++    graph = {model, view};
++    window.__graph = graph;  // For caracol/harness/ask (node ids, positions).
++  } catch (error) {
++    showMessage(`The graph is not available: ${error.message || error}`,
++                'error');
++    return;
++  }
++  for (const control of document.querySelectorAll('#explorer [disabled]')) {
++    control.disabled = false;
++  }
++  new ResizeObserver(() => graph.view.resize())
++      .observe(document.querySelector('.gx-canvas-box'));
++  $('gx-find-form').addEventListener('submit', event => {
++    event.preventDefault();
++    const text = $('gx-query').value.trim();
++    if (text) find(text);
++  });
++  $('gx-sites').addEventListener('click', () => showSites(false));
++  $('gx-zoom-in').addEventListener('click', () => graph.view.zoomBy(1.25));
++  $('gx-zoom-out').addEventListener('click', () => graph.view.zoomBy(0.8));
++  $('gx-fit').addEventListener('click', () => graph.view.fit());
++  $('gx-clear').addEventListener('click', () => showSites(true));
++  $('gx-retry').addEventListener('click', () => retry && retry());
++  $('gx-related').addEventListener('click',
++      () => openRelated(graph.model.get(selected).data.url));
++  $('gx-open-site').addEventListener('click', () => {
++    const d = graph.model.get(selected).data;
++    openSite(d.host || hostOf(d.url));
++  });
++  $('gx-ask-about').addEventListener('click', () => {
++    const d = graph.model.get(selected).data;
++    question.value = `About “${d.title || d.url}”: `;
++    question.focus();
++  });
++  $('gx-remove').addEventListener('click', () => removeNode(selected));
++  const list = $('gx-list');
++  list.addEventListener('keydown', listKey);
++  list.addEventListener('click', event => {
++    const li = event.target.closest('li');
++    if (li) select(li.dataset.id, true);
++  });
++  list.addEventListener('dblclick', event => {
++    const li = event.target.closest('li');
++    if (li) openNode(graph.model.get(li.dataset.id));
++  });
++  renderList();
++  renderPanel();
++  showSites(false);
++}
++
++startGraph();
 +)CARACOL";
 +
 +}  // namespace caracol
@@ -3010,12 +3546,188 @@ index 0000000000..60c4c06faf
 +}  // namespace caracol
 +
 +#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_ASK_HANDLER_H_
+diff --git a/chrome/browser/caracol/ui/caracol_graph_handler.cc b/chrome/browser/caracol/ui/caracol_graph_handler.cc
+new file mode 100644
+index 0000000000..72c64dd97e
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_graph_handler.cc
+@@ -0,0 +1,109 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/caracol_graph_handler.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/caracol/caracol_features.h"
++#include "chrome/browser/caracol/ui/settings_input.h"
++#include "content/public/browser/web_ui.h"
++#include "url/gurl.h"
++
++namespace caracol {
++
++namespace {
++
++using memory::MemoryService;
++
++}  // namespace
++
++CaracolGraphHandler::CaracolGraphHandler(Profile* profile)
++    : profile_(profile) {}
++
++CaracolGraphHandler::~CaracolGraphHandler() = default;
++
++void CaracolGraphHandler::RegisterMessages() {
++  using Handler = void (CaracolGraphHandler::*)(const base::ListValue&);
++  const std::pair<const char*, Handler> kMessages[] = {
++      {"caracolGraphOverview", &CaracolGraphHandler::HandleOverview},
++      {"caracolGraphSite", &CaracolGraphHandler::HandleSite},
++      {"caracolGraphRelated", &CaracolGraphHandler::HandleRelated},
++  };
++  for (const auto& [name, handler] : kMessages) {
++    web_ui()->RegisterMessageCallback(
++        name, base::BindRepeating(handler, base::Unretained(this)));
++  }
++}
++
++void CaracolGraphHandler::OnJavascriptDisallowed() {
++  weak_factory_.InvalidateWeakPtrs();
++}
++
++MemoryService* CaracolGraphHandler::Begin(const base::ListValue& args) {
++  if (args.empty() || !args[0].is_string()) {
++    return nullptr;
++  }
++  AllowJavascript();
++  MemoryService* memory =
++      IsCaracolEnabled() ? MemoryService::GetForProfile(profile_) : nullptr;
++  if (!memory) {
++    RejectJavascriptCallback(args[0], base::Value("Memory is off. Turn it on in Settings."));
++  }
++  return memory;
++}
++
++void CaracolGraphHandler::HandleOverview(const base::ListValue& args) {
++  if (MemoryService* memory = Begin(args)) {
++    memory->GraphOverview(Reply(args[0]));
++  }
++}
++
++void CaracolGraphHandler::HandleSite(const base::ListValue& args) {
++  MemoryService* memory = Begin(args);
++  if (!memory) {
++    return;
++  }
++  std::optional<std::string> host =
++      args.size() > 1 ? settings::ParseGraphHost(args[1]) : std::nullopt;
++  if (!host) {
++    RejectJavascriptCallback(args[0], base::Value("Invalid site."));
++    return;
++  }
++  memory->GraphSite(std::move(*host), Reply(args[0]));
++}
++
++void CaracolGraphHandler::HandleRelated(const base::ListValue& args) {
++  MemoryService* memory = Begin(args);
++  if (!memory) {
++    return;
++  }
++  std::optional<GURL> url =
++      args.size() > 1 ? settings::ParseGraphUrl(args[1]) : std::nullopt;
++  if (!url) {
++    RejectJavascriptCallback(args[0], base::Value("Invalid page link."));
++    return;
++  }
++  memory->GraphRelated(std::move(*url), Reply(args[0]));
++}
++
++MemoryService::GraphCallback CaracolGraphHandler::Reply(
++    const base::Value& callback_id) {
++  // The weak pointer drops the reply of a page that is gone.
++  return base::BindOnce(&CaracolGraphHandler::OnResult,
++                        weak_factory_.GetWeakPtr(), callback_id.Clone());
++}
++
++void CaracolGraphHandler::OnResult(
++    base::Value callback_id,
++    base::expected<base::DictValue, std::string> result) {
++  if (result.has_value()) {
++    ResolveJavascriptCallback(callback_id, base::Value(std::move(*result)));
++  } else {
++    RejectJavascriptCallback(callback_id, base::Value(result.error()));
++  }
++}
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/caracol_graph_handler.h b/chrome/browser/caracol/ui/caracol_graph_handler.h
+new file mode 100644
+index 0000000000..01a7700bd7
+--- /dev/null
++++ b/chrome/browser/caracol/ui/caracol_graph_handler.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_CARACOL_GRAPH_HANDLER_H_
++#define CHROME_BROWSER_CARACOL_UI_CARACOL_GRAPH_HANDLER_H_
++
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/types/expected.h"
++#include "base/values.h"
++#include "chrome/browser/caracol/memory/memory_service.h"
++#include "content/public/browser/web_ui_message_handler.h"
++
++class Profile;
++
++namespace caracol {
++
++// The graph explorer messages of chrome://caracol/ask
++// (caracol/contracts/graph_explorer.md section 2): caracolGraphOverview(),
++// caracolGraphSite(host), caracolGraphRelated(url). Each checks its input,
++// asks MemoryService and resolves with its dict, or rejects with one line.
++// Several requests may run at once; replies after the page is gone are
++// dropped.
++class CaracolGraphHandler : public content::WebUIMessageHandler {
++ public:
++  explicit CaracolGraphHandler(Profile* profile);
++  CaracolGraphHandler(const CaracolGraphHandler&) = delete;
++  CaracolGraphHandler& operator=(const CaracolGraphHandler&) = delete;
++  ~CaracolGraphHandler() override;
++
++  // content::WebUIMessageHandler:
++  void RegisterMessages() override;
++  // The page closed or navigated: drop the replies of running requests.
++  void OnJavascriptDisallowed() override;
++
++ private:
++  // A string callback id first; allows JS; the memory service, or null after
++  // rejecting.
++  memory::MemoryService* Begin(const base::ListValue& args);
++  void HandleOverview(const base::ListValue& args);
++  void HandleSite(const base::ListValue& args);
++  void HandleRelated(const base::ListValue& args);
++  memory::MemoryService::GraphCallback Reply(const base::Value& callback_id);
++  void OnResult(base::Value callback_id,
++                base::expected<base::DictValue, std::string> result);
++
++  raw_ptr<Profile> profile_;
++  base::WeakPtrFactory<CaracolGraphHandler> weak_factory_{this};
++};
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_GRAPH_HANDLER_H_
 diff --git a/chrome/browser/caracol/ui/caracol_page.cc b/chrome/browser/caracol/ui/caracol_page.cc
 new file mode 100644
-index 0000000000..50e7c7dea1
+index 0000000000..93df12f2b5
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/caracol_page.cc
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,899 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -3067,12 +3779,245 @@ index 0000000000..50e7c7dea1
 +.result { margin: 8px 0; }
 +.result .url { color: #555; word-break: break-all; }
 +#message { min-height: 1.2em; }
-+#question { width: 640px; height: 72px; }
-+#answer { white-space: pre-wrap; max-width: 720px; min-height: 1.2em; }
-+#sources, .sources { padding-left: 0; list-style: none; }
-+.old-answer { white-space: pre-wrap; max-width: 720px; margin: 6px 0; }
-+#history details { margin: 6px 0; }
-+#history summary { cursor: pointer; }
++
++/* chrome://caracol/ask: the ask column and the memory graph. Everything
++   below is under body.ask, so the settings page does not change. */
++body.ask {
++  --bg: #F2F5F4; --surface: #FFFFFF; --ink: #1D2A2B; --muted: #5E6E6E;
++  --line: #D3DDDA; --site: #2F6E73; --question: #8A500E;
++  --on-site: #FFFFFF; --wash: rgba(47, 110, 115, 0.14);
++  --serif: "Iowan Old Style", "New York", Charter, Georgia, ui-serif, serif;
++  color-scheme: light dark;
++  margin: 0; max-width: none; height: 100vh; display: grid;
++  grid-template-rows: auto minmax(0, 1fr);
++  background: var(--bg); color: var(--ink);
++}
++@media (prefers-color-scheme: dark) {
++  body.ask {
++    --bg: #121A1B; --surface: #1A2425; --ink: #DCE6E4; --muted: #93A6A3;
++    --line: #2B3A3B; --site: #6CB6B4; --question: #E0A458;
++    --on-site: #0F1617; --wash: rgba(108, 182, 180, 0.18);
++  }
++}
++.ask #explorer {
++  --gx-bg: var(--bg); --gx-ink: var(--ink); --gx-muted: var(--muted);
++  --gx-line: var(--line); --gx-site: var(--site); --gx-page: #7A8C8A;
++  --gx-question: var(--question); --gx-accent: var(--question);
++}
++@media (prefers-color-scheme: dark) {
++  .ask #explorer { --gx-page: #93A6A3; }
++}
++.ask .note, .ask td.note { color: var(--muted); }
++.ask .warning { color: var(--question); }
++.ask .error { color: #B3261E; }
++@media (prefers-color-scheme: dark) {
++  .ask .error { color: #F2958C; }
++}
++.ask a { color: var(--site); }
++.ask button {
++  font: inherit; color: var(--ink); background: var(--surface);
++  border: 1px solid var(--line); border-radius: 6px; padding: 4px 11px;
++  margin: 0; cursor: pointer;
++}
++.ask button:hover:not(:disabled) { border-color: var(--muted); }
++.ask button:disabled { opacity: 0.45; cursor: default; }
++.ask button.primary {
++  background: var(--site); border-color: var(--site); color: var(--on-site);
++  font-weight: 600; padding: 4px 18px;
++}
++.ask :focus-visible { outline: 2px solid var(--site); outline-offset: 2px; }
++.ask .top {
++  display: flex; align-items: center; justify-content: space-between;
++  padding: 8px 20px; border-bottom: 1px solid var(--line);
++}
++.ask h1 {
++  font: 600 21px/1.2 var(--serif); margin: 0; gap: 10px;
++}
++.ask .layout {
++  display: grid; min-height: 0;
++  grid-template-columns: minmax(320px, 1fr) minmax(0, 2fr);
++}
++
++/* The ask column: the question and answer are prose, so they are serif. */
++.ask .ask-col { overflow: auto; padding: 14px 22px 40px; }
++.ask .ask-col h2 {
++  font-size: 13px; font-weight: 600; color: var(--muted); border: 0;
++  margin: 22px 0 6px;
++}
++.ask label[for=question] { margin: 10px 0 6px; font-weight: 600; }
++.ask #question {
++  width: 100%; height: 84px; box-sizing: border-box; resize: vertical;
++  font: 16px/1.45 var(--serif); padding: 8px 10px; color: var(--ink);
++  background: var(--surface); border: 1px solid var(--line);
++  border-radius: 8px;
++}
++.ask #question:focus-visible { outline-offset: 0; border-color: var(--site); }
++.ask .ask-row {
++  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
++  margin-top: 8px;
++}
++.ask #keys { margin: 6px 0 0; font-size: 12px; }
++.ask #answer {
++  white-space: pre-wrap; max-width: 62ch; min-height: 1.4em;
++  font: 16px/1.55 var(--serif);
++}
++.ask #sources, .ask .sources {
++  padding-left: 0; list-style: none; margin: 4px 0;
++}
++.ask #sources li, .ask .sources li { margin: 0 0 8px; }
++.ask .url { font-size: 12px; word-break: break-all; margin-left: 38px; }
++.ask button.src-n {
++  min-width: 32px; padding: 0 4px; border-color: transparent;
++  background: var(--wash); color: var(--question); font-weight: 600;
++  font-variant-numeric: tabular-nums;
++}
++.ask .old-answer {
++  white-space: pre-wrap; max-width: 62ch; margin: 6px 0;
++  font: 15px/1.5 var(--serif);
++}
++.ask #history details {
++  margin: 4px 0; padding: 4px 0; border-bottom: 1px solid var(--line);
++}
++.ask #history details button { margin: 4px 6px 4px 0; }
++.ask #history summary { cursor: pointer; }
++.ask #clear-history { margin-bottom: 8px; }
++
++/* The memory graph: the large part of the page. */
++.ask #explorer {
++  display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
++  min-height: 0; border-left: 1px solid var(--line);
++  background: var(--surface);
++}
++.ask .gx-bar {
++  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
++  padding: 8px 14px; border-bottom: 1px solid var(--line);
++}
++.ask #gx-heading {
++  font: 600 17px/1.2 var(--serif); margin: 0 auto 0 0; border: 0;
++}
++.ask #gx-totals {
++  font: 12px system-ui, sans-serif; color: var(--muted); margin-left: 6px;
++  font-variant-numeric: tabular-nums;
++}
++.ask #gx-find-form { display: flex; gap: 6px; }
++.ask #gx-query {
++  width: 220px; padding: 4px 9px; color: var(--ink);
++  background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
++}
++.ask .gx-tools { display: flex; gap: 4px; }
++.ask #gx-zoom-in, .ask #gx-zoom-out { min-width: 30px; padding: 4px 0; }
++.ask .gx-stage {
++  display: grid; grid-template-columns: minmax(0, 1fr) 270px; min-height: 0;
++}
++.ask .gx-canvas-box {
++  position: relative; min-width: 0; min-height: 0; background: var(--bg);
++}
++.ask #gx-canvas {
++  position: absolute; inset: 0; width: 100%; height: 100%; display: block;
++}
++.ask #gx-message {
++  position: absolute; top: 12px; left: 12px; right: 12px; margin: 0 auto;
++  max-width: 520px; display: flex; align-items: center; gap: 12px;
++  justify-content: space-between; padding: 8px 12px; border-radius: 8px;
++  background: var(--surface); border: 1px solid var(--line);
++}
++.ask #gx-message[hidden] { display: none; }
++.ask #gx-message.note { color: var(--muted); }
++.ask #gx-panel {
++  display: flex; flex-direction: column; min-height: 0; overflow: hidden;
++  border-left: 1px solid var(--line);
++}
++/* A long title scrolls here; it must not push the list off the page. */
++.ask #gx-detail {
++  padding: 12px 14px; border-bottom: 1px solid var(--line);
++  flex: none; max-height: 60%; overflow: auto;
++}
++.ask #gx-node-empty { margin: 0; }
++.ask #gx-node-kind { margin: 0 0 2px; font-size: 12px; }
++.ask #gx-node-title {
++  font: 600 15px/1.3 var(--serif); margin: 0 0 4px; overflow-wrap: anywhere;
++}
++.ask #gx-node-link {
++  display: block; font-size: 12px; word-break: break-all; margin-bottom: 6px;
++}
++.ask #gx-node-link[hidden] { display: none; }
++.ask #gx-node dl { margin: 6px 0 10px; }
++.ask #gx-node dl div { display: flex; gap: 8px; }
++.ask #gx-node dl div[hidden] { display: none; }
++.ask #gx-node dt { color: var(--muted); width: 70px; flex: none; }
++.ask #gx-node dd { margin: 0; overflow-wrap: anywhere; }
++.ask .gx-actions { display: flex; flex-wrap: wrap; gap: 6px; }
++.ask #gx-list-label {
++  font-size: 12px; font-weight: 600; color: var(--muted);
++  margin: 10px 14px 4px;
++}
++.ask #gx-list {
++  flex: 1; min-height: 80px; overflow: auto; list-style: none;
++  margin: 0; padding: 0 0 8px;
++  /* The hidden .kind spans are absolute: keep them inside the scroll box. */
++  position: relative;
++}
++.ask #gx-list:focus-visible { outline-offset: -2px; }
++.ask #gx-list li {
++  padding: 3px 14px; white-space: nowrap; overflow: hidden;
++  text-overflow: ellipsis; cursor: default;
++}
++.ask #gx-list li::before {
++  content: ""; display: inline-block; width: 8px; height: 8px;
++  border-radius: 50%; margin-right: 8px; background: var(--gx-page);
++}
++.ask #gx-list li[data-kind=site]::before { background: var(--site); }
++.ask #gx-list li[data-kind=question]::before {
++  background: var(--question); border-radius: 1px; transform: rotate(45deg);
++}
++.ask #gx-list li[aria-selected=true] { background: var(--wash); }
++.ask #gx-list:focus-visible li[aria-selected=true] {
++  outline: 2px solid var(--site); outline-offset: -2px;
++}
++.ask #gx-list .kind {
++  position: absolute; width: 1px; height: 1px; overflow: hidden;
++  clip-path: inset(50%);
++}
++.ask .gx-foot {
++  display: flex; flex-wrap: wrap; justify-content: space-between;
++  gap: 4px 16px; padding: 6px 14px; font-size: 12px; color: var(--muted);
++  border-top: 1px solid var(--line);
++}
++.ask .gx-foot p { margin: 0; }
++.ask .lg { margin-right: 12px; white-space: nowrap; }
++.ask .lg::before {
++  content: ""; display: inline-block; vertical-align: middle;
++  margin-right: 5px; width: 9px; height: 9px; border-radius: 50%;
++}
++.ask .lg-site::before { background: var(--site); width: 12px; height: 12px; }
++.ask .lg-page::before {
++  background: conic-gradient(#C77D7D, #8FA86A, #6A8FB8, #B07AB0, #C77D7D);
++}
++.ask .lg-question::before {
++  background: var(--question); border-radius: 1px; transform: rotate(45deg);
++}
++.ask .lg-related::before, .ask .lg-nav::before, .ask .lg-source::before {
++  width: 16px; height: 0; border-radius: 0;
++  border-top: 1px solid var(--muted);
++}
++.ask .lg-nav::before { border-top-width: 1.5px; }
++.ask .lg-source::before { border-top: 2px solid var(--question); }
++
++/* A narrow window: the graph goes under the ask column. */
++@media (max-width: 900px) {
++  body.ask { display: block; height: auto; }
++  .ask .layout { display: block; }
++  .ask .ask-col { overflow: visible; }
++  .ask #explorer {
++    height: 88vh; min-height: 520px; border-left: 0;
++    border-top: 1px solid var(--line);
++  }
++  .ask .gx-stage {
++    grid-template-columns: minmax(0, 1fr);
++    grid-template-rows: minmax(0, 1fr) minmax(0, 38%);
++  }
++  .ask #gx-panel { border-left: 0; border-top: 1px solid var(--line); }
++}
 +)CARACOL";
 +
 +// DOM is written with textContent / Text nodes only; no HTML from data.
@@ -4534,10 +5479,10 @@ index 0000000000..b3370d3ce0
 +#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_SETTINGS_HANDLER_H_
 diff --git a/chrome/browser/caracol/ui/caracol_ui.cc b/chrome/browser/caracol/ui/caracol_ui.cc
 new file mode 100644
-index 0000000000..06aa9c2133
+index 0000000000..2f065d98fc
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/caracol_ui.cc
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,133 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -4557,8 +5502,11 @@ index 0000000000..06aa9c2133
 +#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
 +#include "chrome/browser/caracol/ui/ask_page.h"
 +#include "chrome/browser/caracol/ui/caracol_ask_handler.h"
++#include "chrome/browser/caracol/ui/caracol_graph_handler.h"
 +#include "chrome/browser/caracol/ui/caracol_page.h"
 +#include "chrome/browser/caracol/ui/caracol_settings_handler.h"
++#include "chrome/browser/caracol/ui/graph_model_js.h"
++#include "chrome/browser/caracol/ui/graph_view_js.h"
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/grit/chrome_unscaled_resources.h"
 +#include "content/public/browser/browser_context.h"
@@ -4578,6 +5526,9 @@ index 0000000000..06aa9c2133
 +constexpr char kStatusPath[] = "status.json";
 +constexpr char kAskPath[] = "ask";
 +constexpr char kAskScriptPath[] = "ask.js";
++// ES modules of the ask page; ".js" is served as application/javascript.
++constexpr char kGraphModelPath[] = "graph_model.js";
++constexpr char kGraphViewPath[] = "graph_view.js";
 +
 +std::string BuildStatusJson(Profile* profile) {
 +  base::ListValue helpers;
@@ -4613,7 +5564,7 @@ index 0000000000..06aa9c2133
 +bool ShouldHandleRequest(const std::string& path) {
 +  return path == kStatusPath || path == kScriptPath || path == kStylePath ||
 +         path == kLogoPath || path == kAskPath || path == kAskScriptPath ||
-+         path.empty();
++         path == kGraphModelPath || path == kGraphViewPath || path.empty();
 +}
 +
 +void HandleRequest(Profile* profile,
@@ -4625,12 +5576,14 @@ index 0000000000..06aa9c2133
 +            IDR_PRODUCT_LOGO_64));
 +    return;
 +  }
-+  std::string body = path == kStatusPath      ? BuildStatusJson(profile)
-+                     : path == kScriptPath    ? std::string(kCaracolPageJs)
-+                     : path == kStylePath     ? std::string(kCaracolPageCss)
-+                     : path == kAskPath       ? std::string(kAskPageHtml)
-+                     : path == kAskScriptPath ? std::string(kAskPageJs)
-+                                              : std::string(kCaracolPageHtml);
++  std::string body = path == kStatusPath       ? BuildStatusJson(profile)
++                     : path == kScriptPath     ? std::string(kCaracolPageJs)
++                     : path == kStylePath      ? std::string(kCaracolPageCss)
++                     : path == kAskPath        ? std::string(kAskPageHtml)
++                     : path == kAskScriptPath  ? std::string(kAskPageJs)
++                     : path == kGraphModelPath ? std::string(kGraphModelJs)
++                     : path == kGraphViewPath  ? std::string(kGraphViewJs)
++                                               : std::string(kCaracolPageHtml);
 +  std::move(callback).Run(
 +      base::MakeRefCounted<base::RefCountedString>(std::move(body)));
 +}
@@ -4655,6 +5608,7 @@ index 0000000000..06aa9c2133
 +      base::BindRepeating(&HandleRequest, base::Unretained(profile)));
 +  web_ui->AddMessageHandler(std::make_unique<CaracolSettingsHandler>(profile));
 +  web_ui->AddMessageHandler(std::make_unique<CaracolAskHandler>(profile));
++  web_ui->AddMessageHandler(std::make_unique<CaracolGraphHandler>(profile));
 +}
 +
 +CaracolUI::~CaracolUI() = default;
@@ -4708,12 +5662,1515 @@ index 0000000000..56f4aed131
 +}  // namespace caracol
 +
 +#endif  // CHROME_BROWSER_CARACOL_UI_CARACOL_UI_H_
+diff --git a/chrome/browser/caracol/ui/graph_model_js.cc b/chrome/browser/caracol/ui/graph_model_js.cc
+new file mode 100644
+index 0000000000..308bd40ea9
+--- /dev/null
++++ b/chrome/browser/caracol/ui/graph_model_js.cc
+@@ -0,0 +1,714 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/graph_model_js.h"
++
++namespace caracol {
++
++const char kGraphModelJs[] = R"CARACOL(
++// Graph store and force-directed layout of the graph explorer
++// (contracts/graph_explorer.md §4.1, §4.2). No DOM use.
++
++const GOLDEN = Math.PI * (3 - Math.sqrt(5));
++const ALPHA_MIN = 0.001;
++const DECAY = 1 - Math.pow(ALPHA_MIN, 1 / 300);  // ~300 ticks from 1 to rest
++const KEEP = 0.6;           // velocity kept per tick
++const THETA2 = 0.81;        // Barnes-Hut opening criterion, squared
++const DIST_MIN2 = 1;
++const DIST_MAX2 = 300 * 300;  // no repulsion beyond: far parts stay close
++const GRAVITY = 0.02;
++const MAX_DEPTH = 24;
++const MAX_SPEED = 40;
++const PAD = 3;              // gap kept between node circles
++const HEAT_NEW = 1;         // temperature of a new node
++const HEAT_TOUCHED = 0.3;   // neighbours of a dragged or removed node
++const HEAT_LINKED = 0.1;    // endpoints of a new edge
++const REHEAT_NEAR = 0.01;   // whole graph, when nodes are added near a node
++const REHEAT_FREE = 0.03;   // whole graph, when nodes are added at the centre
++
++// World radius of a node; the layout keeps these circles apart.
++export function nodeRadius(node) {
++  const s = Math.max(0, Number(node.size) || 0);
++  if (node.kind === 'site') return Math.min(40, 8 + 2.5 * Math.sqrt(s));
++  if (node.kind === 'question') return 12;
++  return Math.min(14, 5 + 1.6 * Math.log2(1 + s));
++}
++
++function charge(node, r) {
++  return node.kind === 'page' ? -(20 + 2 * r) : -(30 + 4 * r);
++}
++
++function restLength(kind, w, rs, rt) {
++  switch (kind) {
++    case 'on-site': return rs + rt + 30;
++    case 'source': return rs + rt + 25;
++    case 'nav': return rs + rt + 45;
++    default: return rs + rt + 35 + 90 * (1 - Math.min(1, Math.max(0, w)));
++  }
++}
++
++function edgeKey(kind, s, t) {
++  return kind === 'related' && s > t ? kind + '\n' + t + '\n' + s
++                                     : kind + '\n' + s + '\n' + t;
++}
++
++export class GraphModel {
++  constructor({maxNodes = 600} = {}) {
++    this.maxNodes = maxNodes;
++    this.nodes = [];   // read only outside; same array and node objects forever
++    this.edges = [];
++    this._byId = new Map();
++    this._edgeByKey = new Map();
++    this._meta = new Map();   // id -> {seq, heat}
++    this._protected = new Set();
++    this._seq = 0;
++    this._alpha = 0;
++    this._still = true;
++    this._seed = 1;
++    this._cache = null;
++    this._tree = null;
++  }
++
++  // Seeded generator (LCG): no Math.random, so the layout is reproducible.
++  _rand() {
++    this._seed = (Math.imul(this._seed, 1664525) + 1013904223) >>> 0;
++    return this._seed / 4294967296;
++  }
++
++  get(id) { return this._byId.get(id) || null; }
++
++  addNode(node) {
++    const placed = this._add(node, null, this.nodes.length, this._centroid());
++    if (placed.added) this._wake(this.nodes.length === 1 ? 1 : REHEAT_FREE);
++    this._cap(new Set([placed.node.id]));
++    return placed.node;
++  }
++
++  addEdge(edge) {
++    const {source, target} = edge || {};
++    if (source === target || !this._byId.has(source) ||
++        !this._byId.has(target)) {
++      return null;
++    }
++    const kind = edge.kind || 'related';
++    const weight = Number.isFinite(edge.weight) ? edge.weight : 1;
++    const key = edgeKey(kind, source, target);
++    let e = this._edgeByKey.get(key);
++    if (e) {
++      if (weight > e.weight) {
++        e.weight = weight;
++        this._cache = null;
++      }
++      return e;
++    }
++    e = {source, target, kind, weight};
++    this.edges.push(e);
++    this._edgeByKey.set(key, e);
++    // A new edge between settled nodes pulls both; to a new (hot) node, the
++    // new node does the moving and the settled one stays.
++    if (Math.max(this._meta.get(source).heat,
++                 this._meta.get(target).heat) < HEAT_TOUCHED) {
++      this._heat(source, HEAT_LINKED);
++      this._heat(target, HEAT_LINKED);
++    }
++    this._cache = null;
++    return e;
++  }
++
++  // Returns {added: [node], dropped: [id]}.
++  merge({nodes = [], edges = []} = {}, {near = null} = {}) {
++    const nearNode = near == null ? null : this.get(near);
++    const centre = nearNode ? null : this._centroid();
++    const wasEmpty = this.nodes.length === 0;
++    const added = [];
++    const batch = new Set();
++    for (const n of nodes) {
++      const placed = this._add(n, nearNode, added.length, centre);
++      batch.add(placed.node.id);
++      if (placed.added) added.push(placed.node);
++    }
++    for (const e of edges) this.addEdge(e);
++    if (added.length) {
++      this._wake(wasEmpty ? 1 : nearNode ? REHEAT_NEAR : REHEAT_FREE);
++      if (nearNode) this._makeRoom(nearNode, added.length, batch);
++    }
++    return {added, dropped: this._cap(batch)};
++  }
++
++  remove(id) { this._removeIds(new Set([id])); }
++
++  clear() {
++    this.nodes.length = 0;
++    this.edges.length = 0;
++    this._byId.clear();
++    this._edgeByKey.clear();
++    this._meta.clear();
++    this._protected.clear();
++    this._seq = 0;
++    this._alpha = 0;
++    this._still = true;
++    this._seed = 1;
++    this._cache = null;
++  }
++
++  neighbors(id) {
++    const out = [];
++    const seen = new Set();
++    for (const e of this.edges) {
++      const other = e.source === id ? e.target : e.target === id ? e.source
++                                                                 : null;
++      if (other !== null && !seen.has(other)) {
++        seen.add(other);
++        out.push(this._byId.get(other));
++      }
++    }
++    return out;
++  }
++
++  pin(id, x, y) {
++    const n = this.get(id);
++    if (!n) return;
++    n.pinned = true;
++    if (Number.isFinite(x) && Number.isFinite(y)) {
++      n.x = x;
++      n.y = y;
++    }
++    n.vx = n.vy = 0;
++    this._still = false;  // at least the rest pass clears overlap
++    for (const e of this.edges) {
++      if (e.source === id) this._heat(e.target, HEAT_TOUCHED);
++      else if (e.target === id) this._heat(e.source, HEAT_TOUCHED);
++    }
++  }
++
++  unpin(id) {
++    const n = this.get(id);
++    if (!n) return;
++    n.pinned = false;
++    this._heat(id, HEAT_LINKED);
++  }
++
++  // Replaces the protected set: these ids are never dropped by the cap.
++  protect(ids) { this._protected = new Set(ids || []); }
++
++  // One fixed layout tick (dt is accepted and ignored, so the layout is
++  // the same at any frame rate). Returns 0 when still, else > 0.
++  step(dt) {
++    const n = this.nodes.length;
++    if (n === 0 || this._still) return 0;
++    const c = this._ensureCache();
++    const {x, y, vx, vy, t, r, meta} = c;
++    let active = this._alpha >= ALPHA_MIN;
++    for (let i = 0; i < n; i++) {
++      if (meta[i].heat >= ALPHA_MIN) active = true;
++    }
++    if (!active) {
++      this._rest(c);
++      return 0;
++    }
++    this._alpha -= this._alpha * DECAY;
++    for (let i = 0; i < n; i++) {
++      const nd = this.nodes[i];
++      const m = meta[i];
++      m.heat -= m.heat * DECAY;
++      t[i] = nd.pinned ? 0 : Math.max(this._alpha, m.heat);
++      x[i] = nd.x;
++      y[i] = nd.y;
++      vx[i] = nd.pinned ? 0 : nd.vx;
++      vy[i] = nd.pinned ? 0 : nd.vy;
++    }
++    this._links(c);
++    this._charges(c);
++    let energy = 0;
++    for (let i = 0; i < n; i++) {
++      if (t[i] === 0) {
++        vx[i] = vy[i] = 0;
++        continue;
++      }
++      vx[i] = (vx[i] - x[i] * GRAVITY * t[i]) * KEEP;
++      vy[i] = (vy[i] - y[i] * GRAVITY * t[i]) * KEEP;
++      const s2 = vx[i] * vx[i] + vy[i] * vy[i];
++      if (s2 > MAX_SPEED * MAX_SPEED) {
++        const k = MAX_SPEED / Math.sqrt(s2);
++        vx[i] *= k;
++        vy[i] *= k;
++      }
++      x[i] += vx[i];
++      y[i] += vy[i];
++      energy += vx[i] * vx[i] + vy[i] * vy[i];
++    }
++    this._collide(c, false);
++    for (let i = 0; i < n; i++) {
++      const nd = this.nodes[i];
++      if (nd.pinned) continue;
++      nd.x = x[i];
++      nd.y = y[i];
++      nd.vx = vx[i];
++      nd.vy = vy[i];
++    }
++    return energy / n || Number.MIN_VALUE;
++  }
++
++  settle(maxMs = 1000) {
++    const now = () => globalThis.performance.now();
++    const end = now() + maxMs;
++    let steps = 0;
++    while (this.step(1) > 0) {
++      steps++;
++      if (now() >= end) break;
++    }
++    return steps;
++  }
++
++  // Topmost (last in nodes) node whose circle holds the world point.
++  hitTest(x, y, radiusOf = nodeRadius) {
++    for (let i = this.nodes.length - 1; i >= 0; i--) {
++      const n = this.nodes[i];
++      const rr = radiusOf(n);
++      const dx = n.x - x;
++      const dy = n.y - y;
++      if (dx * dx + dy * dy <= rr * rr) return n;
++    }
++    return null;
++  }
++
++  bounds() {
++    if (!this.nodes.length) return {minX: 0, minY: 0, maxX: 0, maxY: 0};
++    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
++    for (const n of this.nodes) {
++      const rr = nodeRadius(n);
++      minX = Math.min(minX, n.x - rr);
++      minY = Math.min(minY, n.y - rr);
++      maxX = Math.max(maxX, n.x + rr);
++      maxY = Math.max(maxY, n.y + rr);
++    }
++    return {minX, minY, maxX, maxY};
++  }
++
++  // ---- store internals ----
++
++  _add(input, nearNode, k, centre) {
++    if (!input || typeof input.id !== 'string' || !input.id) {
++      throw new TypeError('graph node needs a string id');
++    }
++    let n = this._byId.get(input.id);
++    if (n) {
++      if (input.label != null) n.label = String(input.label);
++      if (Number.isFinite(input.size) && input.size !== n.size) {
++        n.size = input.size;
++        this._still = false;  // the radius changed: the rest pass clears overlap
++      }
++      if (input.data) Object.assign(n.data, input.data);
++      this._meta.get(n.id).seq = ++this._seq;
++      this._cache = null;
++      return {node: n, added: false};
++    }
++    n = {
++      id: input.id,
++      kind: input.kind || 'page',
++      label: input.label != null ? String(input.label) : input.id,
++      x: 0, y: 0, vx: 0, vy: 0,
++      pinned: false,
++      size: Number.isFinite(input.size) ? input.size : 1,
++      data: Object.assign({}, input.data),
++    };
++    if (Number.isFinite(input.x) && Number.isFinite(input.y)) {
++      n.x = input.x;
++      n.y = input.y;
++    } else if (nearNode) {
++      const d = nodeRadius(nearNode) + nodeRadius(n) + 20 + 12 * Math.sqrt(k);
++      n.x = nearNode.x + d * Math.cos(k * GOLDEN);
++      n.y = nearNode.y + d * Math.sin(k * GOLDEN);
++    } else {
++      const d = 12 * Math.sqrt(0.5 + k);
++      n.x = centre.x + d * Math.cos(k * GOLDEN);
++      n.y = centre.y + d * Math.sin(k * GOLDEN);
++    }
++    this.nodes.push(n);
++    this._byId.set(n.id, n);
++    this._meta.set(n.id, {seq: ++this._seq, heat: HEAT_NEW});
++    this._cache = null;
++    this._still = false;
++    return {node: n, added: true};
++  }
++
++  _centroid() {
++    let x = 0, y = 0;
++    for (const n of this.nodes) {
++      x += n.x;
++      y += n.y;
++    }
++    const k = this.nodes.length || 1;
++    return {x: x / k, y: y / k};
++  }
++
++  // Warms the settled nodes around `near` (falling to 0 at twice the radius
++  // the new nodes need) so they make room; the rest of the graph stays.
++  _makeRoom(near, count, batch) {
++    const reach = 2 * (nodeRadius(near) + 40 + 14 * Math.sqrt(count));
++    for (const n of this.nodes) {
++      if (n === near || batch.has(n.id)) continue;
++      const d = Math.hypot(n.x - near.x, n.y - near.y);
++      if (d < reach) this._heat(n.id, HEAT_TOUCHED * (1 - d / reach));
++    }
++  }
++
++  _wake(alpha) {
++    this._alpha = Math.max(this._alpha, alpha);
++    this._still = false;
++  }
++
++  _heat(id, heat) {
++    const m = this._meta.get(id);
++    if (!m) return;
++    m.heat = Math.max(m.heat, heat);
++    this._still = false;
++  }
++
++  // Drops the oldest nodes that are not pinned or protected; `keep` (the
++  // batch just added) goes last. Returns the dropped ids.
++  _cap(keep) {
++    const over = this.nodes.length - this.maxNodes;
++    if (over <= 0) return [];
++    const seq = (n) => this._meta.get(n.id).seq;
++    const free = this.nodes.filter(
++        (n) => !n.pinned && !this._protected.has(n.id));
++    free.sort((a, b) => (keep.has(a.id) - keep.has(b.id)) || seq(a) - seq(b));
++    const ids = free.slice(0, over).map((n) => n.id);
++    this._removeIds(new Set(ids));
++    return ids;
++  }
++
++  _removeIds(ids) {
++    let w = 0;
++    for (const n of this.nodes) {
++      if (ids.has(n.id)) {
++        this._byId.delete(n.id);
++        this._meta.delete(n.id);
++      } else {
++        this.nodes[w++] = n;
++      }
++    }
++    if (w === this.nodes.length) return;
++    this.nodes.length = w;
++    w = 0;
++    for (const e of this.edges) {
++      const s = ids.has(e.source);
++      const t = ids.has(e.target);
++      if (s || t) {
++        this._edgeByKey.delete(edgeKey(e.kind, e.source, e.target));
++        if (!s) this._heat(e.source, HEAT_TOUCHED);
++        if (!t) this._heat(e.target, HEAT_TOUCHED);
++      } else {
++        this.edges[w++] = e;
++      }
++    }
++    this.edges.length = w;
++    this._cache = null;
++  }
++
++  // ---- layout internals ----
++
++  _ensureCache() {
++    if (this._cache) return this._cache;
++    const n = this.nodes.length;
++    const m = this.edges.length;
++    const index = new Map();
++    const r = new Float64Array(n);
++    const q = new Float64Array(n);
++    const meta = new Array(n);
++    let maxR = 0;
++    this.nodes.forEach((nd, i) => {
++      index.set(nd.id, i);
++      r[i] = nodeRadius(nd);
++      q[i] = charge(nd, r[i]);
++      meta[i] = this._meta.get(nd.id);
++      maxR = Math.max(maxR, r[i]);
++    });
++    const es = new Int32Array(m);
++    const et = new Int32Array(m);
++    const rest = new Float64Array(m);
++    const str = new Float64Array(m);
++    const bias = new Float64Array(m);
++    const deg = new Float64Array(n);
++    this.edges.forEach((e, k) => {
++      es[k] = index.get(e.source);
++      et[k] = index.get(e.target);
++      deg[es[k]]++;
++      deg[et[k]]++;
++    });
++    this.edges.forEach((e, k) => {
++      const s = es[k];
++      const t = et[k];
++      rest[k] = restLength(e.kind, e.weight, r[s], r[t]);
++      str[k] = (e.kind === 'related' ? 0.5 : 1) / Math.min(deg[s], deg[t]);
++      bias[k] = deg[s] / (deg[s] + deg[t]);
++    });
++    this._cache = {
++      n, m, r, q, meta, maxR, es, et, rest, str, bias,
++      x: new Float64Array(n), y: new Float64Array(n),
++      vx: new Float64Array(n), vy: new Float64Array(n),
++      t: new Float64Array(n), next: new Int32Array(n),
++    };
++    return this._cache;
++  }
++
++  _links(c) {
++    const {m, es, et, rest, str, bias, x, y, vx, vy, t} = c;
++    for (let k = 0; k < m; k++) {
++      const s = es[k];
++      const d = et[k];
++      let dx = x[d] + vx[d] - x[s] - vx[s];
++      let dy = y[d] + vy[d] - y[s] - vy[s];
++      let l = Math.sqrt(dx * dx + dy * dy);
++      if (l === 0) {
++        dx = (this._rand() - 0.5) * 1e-6;
++        l = Math.abs(dx);
++      }
++      l = (l - rest[k]) / l * str[k];
++      dx *= l;
++      dy *= l;
++      const b = bias[k];
++      vx[d] -= dx * b * t[d];
++      vy[d] -= dy * b * t[d];
++      vx[s] += dx * (1 - b) * t[s];
++      vy[s] += dy * (1 - b) * t[s];
++    }
++  }
++
++  // Many-body repulsion with a Barnes-Hut quadtree in flat typed arrays.
++  _charges(c) {
++    const {n, q, x, y, vx, vy, t, next} = c;
++    const T = this._buildTree(c);
++    const {kids, head, bx, by, bw, mass, mx, my} = T;
++    const stack = T.stack;
++    for (let i = 0; i < n; i++) {
++      if (t[i] === 0) continue;
++      const xi = x[i];
++      const yi = y[i];
++      let fx = 0, fy = 0, sp = 0;
++      stack[sp++] = 0;
++      while (sp > 0) {
++        const cell = stack[--sp];
++        const cm = mass[cell];
++        if (cm === 0) continue;
++        if (kids[cell] < 0) {
++          for (let p = head[cell]; p >= 0; p = next[p]) {
++            if (p === i) continue;
++            let dx = x[p] - xi;
++            let dy = y[p] - yi;
++            let l = dx * dx + dy * dy;
++            if (l >= DIST_MAX2) continue;
++            if (l === 0) {
++              dx = (this._rand() - 0.5) * 1e-6;
++              dy = (this._rand() - 0.5) * 1e-6;
++              l = dx * dx + dy * dy;
++            }
++            if (l < DIST_MIN2) l = Math.sqrt(DIST_MIN2 * l);
++            const w = q[p] / l;
++            fx += dx * w;
++            fy += dy * w;
++          }
++          continue;
++        }
++        const dx = mx[cell] - xi;
++        const dy = my[cell] - yi;
++        let l = dx * dx + dy * dy;
++        const w2 = bw[cell] * bw[cell];
++        const inside = xi >= bx[cell] && xi < bx[cell] + bw[cell] &&
++                       yi >= by[cell] && yi < by[cell] + bw[cell];
++        if (!inside && w2 < THETA2 * l) {
++          if (l >= DIST_MAX2) continue;
++          if (l < DIST_MIN2) l = Math.sqrt(DIST_MIN2 * l);
++          const w = cm / l;
++          fx += dx * w;
++          fy += dy * w;
++          continue;
++        }
++        const k = kids[cell];
++        stack[sp++] = k;
++        stack[sp++] = k + 1;
++        stack[sp++] = k + 2;
++        stack[sp++] = k + 3;
++      }
++      vx[i] += fx * t[i];
++      vy[i] += fy * t[i];
++    }
++  }
++
++  _buildTree(c) {
++    const {n, q, x, y, next} = c;
++    let T = this._tree;
++    if (!T || T.cap < 4 * n + 8) T = this._tree = this._newTree(8 * n + 64);
++    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
++    for (let i = 0; i < n; i++) {
++      x0 = Math.min(x0, x[i]);
++      y0 = Math.min(y0, y[i]);
++      x1 = Math.max(x1, x[i]);
++      y1 = Math.max(y1, y[i]);
++    }
++    T.count = 1;
++    T.kids[0] = -1;
++    T.head[0] = -1;
++    T.bx[0] = x0;
++    T.by[0] = y0;
++    T.bw[0] = Math.max(x1 - x0, y1 - y0, 1) * 1.0001;
++    for (let p = 0; p < n; p++) {
++      let cell = 0;
++      let depth = 0;
++      for (;;) {
++        if (T.kids[cell] >= 0) {
++          const h = T.bw[cell] / 2;
++          cell = T.kids[cell] + (x[p] >= T.bx[cell] + h ? 1 : 0) +
++                 (y[p] >= T.by[cell] + h ? 2 : 0);
++          depth++;
++          continue;
++        }
++        const o = T.head[cell];
++        if (o < 0) {
++          T.head[cell] = p;
++          next[p] = -1;
++          break;
++        }
++        if (depth >= MAX_DEPTH || (x[o] === x[p] && y[o] === y[p])) {
++          next[p] = o;
++          T.head[cell] = p;
++          break;
++        }
++        if (T.count + 4 > T.cap) T = this._tree = this._growTree(T);
++        const k = T.count;
++        T.count += 4;
++        const h = T.bw[cell] / 2;
++        for (let j = 0; j < 4; j++) {
++          T.kids[k + j] = -1;
++          T.head[k + j] = -1;
++          T.bx[k + j] = T.bx[cell] + (j & 1 ? h : 0);
++          T.by[k + j] = T.by[cell] + (j & 2 ? h : 0);
++          T.bw[k + j] = h;
++        }
++        T.kids[cell] = k;
++        T.head[cell] = -1;
++        T.head[k + (x[o] >= T.bx[cell] + h ? 1 : 0) +
++               (y[o] >= T.by[cell] + h ? 2 : 0)] = o;
++      }
++    }
++    // Children have larger indices than parents: sum bottom up.
++    const {kids, head, mass, mx, my} = T;
++    for (let cell = T.count - 1; cell >= 0; cell--) {
++      let m = 0, sx = 0, sy = 0;
++      if (kids[cell] < 0) {
++        for (let p = head[cell]; p >= 0; p = next[p]) {
++          m += q[p];
++          sx += q[p] * x[p];
++          sy += q[p] * y[p];
++        }
++      } else {
++        for (let j = kids[cell]; j < kids[cell] + 4; j++) {
++          if (mass[j] === 0) continue;
++          m += mass[j];
++          sx += mass[j] * mx[j];
++          sy += mass[j] * my[j];
++        }
++      }
++      mass[cell] = m;
++      mx[cell] = m ? sx / m : 0;
++      my[cell] = m ? sy / m : 0;
++    }
++    return T;
++  }
++
++  _newTree(cap) {
++    return {
++      cap, count: 0,
++      kids: new Int32Array(cap), head: new Int32Array(cap),
++      bx: new Float64Array(cap), by: new Float64Array(cap),
++      bw: new Float64Array(cap), mass: new Float64Array(cap),
++      mx: new Float64Array(cap), my: new Float64Array(cap),
++      // Depth-first search holds at most 3 cells per level + 4.
++      stack: new Int32Array(4 * MAX_DEPTH + 16),
++    };
++  }
++
++  _growTree(T) {
++    const G = this._newTree(T.cap * 2);
++    for (const key of ['kids', 'head', 'bx', 'by', 'bw', 'mass', 'mx', 'my']) {
++      G[key].set(T[key]);
++    }
++    G.count = T.count;
++    G.stack = T.stack;
++    return G;
++  }
++
++  // Pushes overlapping circles apart (position based, on a uniform grid).
++  // The hotter node of a pair moves more, so new nodes make room for
++  // themselves and the settled part barely moves. `equal`: final pass.
++  _collide(c, equal) {
++    const {n, r, x, y, t, maxR} = c;
++    const size = 2 * maxR + PAD;
++    const grid = new Map();
++    const key = (gx, gy) => gx * 4194304 + gy;
++    for (let i = 0; i < n; i++) {
++      const k = key(Math.floor(x[i] / size), Math.floor(y[i] / size));
++      const list = grid.get(k);
++      if (list) list.push(i);
++      else grid.set(k, [i]);
++    }
++    for (let i = 0; i < n; i++) {
++      const gx = Math.floor(x[i] / size);
++      const gy = Math.floor(y[i] / size);
++      for (let ox = -1; ox <= 1; ox++) {
++        for (let oy = -1; oy <= 1; oy++) {
++          const list = grid.get(key(gx + ox, gy + oy));
++          if (!list) continue;
++          for (const j of list) {
++            if (j <= i) continue;
++            const min = r[i] + r[j] + PAD;
++            let dx = x[j] - x[i];
++            let dy = y[j] - y[i];
++            let d2 = dx * dx + dy * dy;
++            if (d2 >= min * min) continue;
++            const ti = equal ? (this.nodes[i].pinned ? 0 : 1) : t[i];
++            const tj = equal ? (this.nodes[j].pinned ? 0 : 1) : t[j];
++            if (ti + tj === 0) continue;
++            if (d2 === 0) {
++              dx = (this._rand() - 0.5) * 1e-3;
++              dy = (this._rand() - 0.5) * 1e-3;
++              d2 = dx * dx + dy * dy;
++            }
++            const d = Math.sqrt(d2);
++            const push = (min - d) / d;
++            const si = ti / (ti + tj);
++            x[i] -= dx * push * si;
++            y[i] -= dy * push * si;
++            x[j] += dx * push * (1 - si);
++            y[j] += dy * push * (1 - si);
++          }
++        }
++      }
++    }
++  }
++
++  // The layout has cooled: remove what overlap is left, stop all motion.
++  _rest(c) {
++    const {n, x, y} = c;
++    for (let i = 0; i < n; i++) {
++      x[i] = this.nodes[i].x;
++      y[i] = this.nodes[i].y;
++    }
++    for (let pass = 0; pass < 4; pass++) this._collide(c, true);
++    for (let i = 0; i < n; i++) {
++      const nd = this.nodes[i];
++      if (!nd.pinned) {
++        nd.x = x[i];
++        nd.y = y[i];
++      }
++      nd.vx = nd.vy = 0;
++      c.meta[i].heat = 0;
++    }
++    this._alpha = 0;
++    this._still = true;
++  }
++}
++)CARACOL";
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/graph_model_js.h b/chrome/browser/caracol/ui/graph_model_js.h
+new file mode 100644
+index 0000000000..0267a67d21
+--- /dev/null
++++ b/chrome/browser/caracol/ui/graph_model_js.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_GRAPH_MODEL_JS_H_
++#define CHROME_BROWSER_CARACOL_UI_GRAPH_MODEL_JS_H_
++
++namespace caracol {
++
++// chrome://caracol/graph_model.js: the graph store and force layout of the
++// graph explorer (no DOM use; caracol/harness/ask/graph/model_test.mjs runs
++// it under node), so keep it one raw string.
++extern const char kGraphModelJs[];
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_UI_GRAPH_MODEL_JS_H_
+diff --git a/chrome/browser/caracol/ui/graph_view_js.cc b/chrome/browser/caracol/ui/graph_view_js.cc
+new file mode 100644
+index 0000000000..38f83a9d50
+--- /dev/null
++++ b/chrome/browser/caracol/ui/graph_view_js.cc
+@@ -0,0 +1,733 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/ui/graph_view_js.h"
++
++namespace caracol {
++
++// GraphView (contracts/graph_explorer.md §4.3). All text is canvas text.
++const char kGraphViewJs[] = R"CARACOL(
++// Draws a GraphModel on a canvas and owns its pointer and wheel input.
++// World units are the model's; screen = (world - transform) * k + centre.
++
++import {nodeRadius} from './graph_model.js';
++
++const TAU = Math.PI * 2;
++const MIN_PX = 2.5;     // smallest drawn radius at any zoom
++const MARK_PX = 9;      // highlighted nodes keep room for their number
++const LABEL_K = 1.15;   // page labels from this zoom on
++const K_MIN = 0.03, K_MAX = 8;
++const SITE_FONT = '500 12px system-ui, sans-serif';
++const FONT = '11px system-ui, sans-serif';
++const FOCUS_FONT = '500 12px system-ui, sans-serif';
++// The page may set --gx-<key> on the canvas or a parent; these are the
++// same values, so the canvas matches the page without them.
++const THEMES = {
++  light: {bg: '#f2f5f4', ink: '#1d2a2b', muted: '#5e6e6e', line: '#cad6d3',
++          site: '#2f6e73', page: '#7a8c8a', question: '#9a5b12',
++          accent: '#9a5b12', pageS: 40, pageL: 50, rimL: 32},
++  dark: {bg: '#121a1b', ink: '#dce6e4', muted: '#8fa3a1', line: '#2b3a3b',
++         site: '#6cb6b4', page: '#93a6a3', question: '#e0a458',
++         accent: '#e0a458', pageS: 38, pageL: 64, rimL: 0},
++};
++// Page fills are lighter than 3:1 on the light background for some hues;
++// a darker rim of the same hue (rimL) gives the shape its contrast.
++// Edge styles in drawing order: [theme colour, line width (0 = one device
++// pixel), opacity].
++const EDGE = {
++  'on-site': ['muted', 0, 0.4],
++  related0: ['muted', 0, 0.25], related1: ['muted', 0, 0.38],
++  related2: ['muted', 0, 0.52], related3: ['muted', 0, 0.68],
++  nav: ['muted', 1.25, 0.55],
++  source: ['accent', 1.75, 0.9],
++  hot: ['ink', 1.25, 0.7],
++};
++const DIM = 0.3;          // opacity of what is not part of a highlight
++const SITE_TINT = 0.16;   // fill opacity of a site disc
++
++const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
++
++// A stable hue for a host (FNV-1a), outside 5..65 (the accent's oranges).
++function hue(text) {
++  let h = 2166136261;
++  for (let i = 0; i < text.length; i++) {
++    h ^= text.charCodeAt(i);
++    h = Math.imul(h, 16777619);
++  }
++  return (65 + (h >>> 0) % 300) % 360;
++}
++
++function hostOf(node) {
++  const data = node.data || {};
++  if (data.host) return data.host;
++  try {
++    return new URL(data.url).hostname;
++  } catch {
++    return '';
++  }
++}
++
++export class GraphView {
++  constructor(canvas, model, {onSelect, onOpen, onHover} = {}) {
++    this.canvas = canvas;
++    this.model = model;
++    this.ctx = canvas.getContext('2d', {alpha: false});
++    this.onSelect = onSelect || (() => {});
++    this.onOpen = onOpen || (() => {});
++    this.onHover = onHover || (() => {});
++    this.transform = {x: 0, y: 0, k: 1};
++    this.width = 1;
++    this.height = 1;
++    this.dpr = 0;
++    this.selected = null;
++    this.hovered = null;
++    this.highlight = new Set();
++    this.numbers = new Map();
++    this.drag = null;
++    this.anim = null;
++    this.layout = false;
++    this.layoutUntil = 0;
++    this.raf = 0;
++    this.last = 0;
++    this.running = false;
++    this.shown = [];
++    this.debugFrames = {count: 0, lastMs: 0, maxMs: 0};
++    this.debugLabels = 0;
++    this.texts = new WeakMap();  // node -> {label, font, text, w}
++    this.hues = new WeakMap();   // node -> hue, or -1 without a host
++    this.listeners = [];
++    this.frame = this.frame.bind(this);
++    this.onDpr = () => this.resize();
++    this.dark = matchMedia('(prefers-color-scheme: dark)');
++    this.still = matchMedia('(prefers-reduced-motion: reduce)');
++    canvas.style.touchAction = 'none';
++    const on = (target, type, fn, options) => {
++      target.addEventListener(type, fn, options);
++      this.listeners.push([target, type, fn, options]);
++    };
++    on(canvas, 'pointerdown', e => this.down(e));
++    on(canvas, 'pointermove', e => this.move(e));
++    on(canvas, 'pointerup', e => this.up(e, false));
++    on(canvas, 'pointercancel', e => this.up(e, true));
++    on(canvas, 'pointerleave', () => this.drag || this.setHover(null));
++    on(canvas, 'dblclick', e => this.dblclick(e));
++    on(canvas, 'wheel', e => this.wheel(e), {passive: false});
++    on(this.dark, 'change', () => {
++      this.readTheme();
++      this.wake();
++    });
++    this.resize();
++  }
++
++  // --- API (contract §4.3)
++
++  setSelected(id) {
++    this.selected = id ?? null;
++    this.wake();
++  }
++
++  setHighlight(ids, {numbers} = {}) {
++    this.highlight = new Set(ids);
++    this.numbers = numbers || new Map();
++    this.wake();
++  }
++
++  focus(id) {
++    const node = this.model && this.model.get(id);
++    if (node) {
++      this.animateTo({x: node.x, y: node.y, k: Math.max(this.transform.k, 1)}, node);
++    }
++  }
++
++  fit() {
++    if (!this.model) return;
++    if (!this.model.nodes.length) {
++      this.animateTo({x: 0, y: 0, k: 1});
++      return;
++    }
++    const b = this.model.bounds();
++    const margin = 48;  // the largest radius (40) and a little air, in world units
++    const w = b.maxX - b.minX + 2 * margin, h = b.maxY - b.minY + 2 * margin;
++    const k = clamp(Math.min((this.width - 24) / w, (this.height - 24) / h), K_MIN, 2);
++    this.animateTo({x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2, k});
++  }
++
++  zoomBy(factor) {
++    const t = this.transform;
++    this.animateTo({x: t.x, y: t.y, k: clamp(t.k * factor, K_MIN, K_MAX)});
++  }
++
++  // The canvas is sized by CSS; this matches its backing store to it.
++  resize() {
++    if (!this.model) return;
++    const dpr = window.devicePixelRatio || 1;
++    this.width = Math.max(1, this.canvas.clientWidth);
++    this.height = Math.max(1, this.canvas.clientHeight);
++    this.canvas.width = Math.round(this.width * dpr);
++    this.canvas.height = Math.round(this.height * dpr);
++    if (this.canvas.clientWidth !== this.width || this.canvas.clientHeight !== this.height) {
++      // Not sized by CSS: the new backing store would grow the box at each
++      // resize (x2 at DPR 2, without end). Keep the box at its size.
++      console.warn('GraphView: size the canvas with CSS');
++      this.canvas.style.width = this.width + 'px';
++      this.canvas.style.height = this.height + 'px';
++    }
++    if (dpr !== this.dpr) {  // a move to another screen
++      if (this.dprQuery) this.dprQuery.removeEventListener('change', this.onDpr);
++      this.dprQuery = matchMedia(`(resolution: ${dpr}dppx)`);
++      this.dprQuery.addEventListener('change', this.onDpr);
++      this.dpr = dpr;
++    }
++    this.readTheme();
++    this.draw();
++  }
++
++  refresh() {
++    if (!this.model) return;
++    if (this.selected && !this.model.get(this.selected)) this.selected = null;
++    if (this.hovered && !this.model.get(this.hovered)) this.setHover(null);
++    this.startLayout();
++  }
++
++  destroy() {
++    cancelAnimationFrame(this.raf);
++    this.raf = 0;
++    this.running = false;
++    for (const [target, type, fn, options] of this.listeners) {
++      target.removeEventListener(type, fn, options);
++    }
++    this.listeners = [];
++    if (this.dprQuery) this.dprQuery.removeEventListener('change', this.onDpr);
++    this.dprQuery = null;
++    this.model = null;
++  }
++
++  // --- coordinates and test hooks
++
++  toScreen(x, y) {
++    const t = this.transform;
++    return {x: (x - t.x) * t.k + this.width / 2, y: (y - t.y) * t.k + this.height / 2};
++  }
++
++  toWorld(x, y) {
++    const t = this.transform;
++    return {x: (x - this.width / 2) / t.k + t.x, y: (y - this.height / 2) / t.k + t.y};
++  }
++
++  debugScreen(id) {
++    const node = this.model && this.model.get(id);
++    return node ? {...this.toScreen(node.x, node.y), r: this.screenRadius(node)} : null;
++  }
++
++  debugVisible() {
++    return this.shown.map(n => n.id);
++  }
++
++  get debugHighlighted() {
++    return [...this.highlight];
++  }
++
++  get debugSelected() {
++    return this.selected;
++  }
++
++  // --- input
++
++  point(e) {
++    const r = this.canvas.getBoundingClientRect();
++    return {x: e.clientX - r.left, y: e.clientY - r.top};
++  }
++
++  hit(p) {
++    const w = this.toWorld(p.x, p.y), k = this.transform.k;
++    return this.model.hitTest(w.x, w.y, n => (this.screenRadius(n) + 3) / k) || null;
++  }
++
++  screenRadius(node) {
++    const r = Math.max(MIN_PX, nodeRadius(node) * this.transform.k);
++    return this.highlight.has(node.id) ? Math.max(MARK_PX, r) : r;
++  }
++
++  setHover(node) {
++    const id = node ? node.id : null;
++    if (id === this.hovered) return;
++    this.hovered = id;
++    if (!this.drag) this.canvas.style.cursor = node ? 'pointer' : '';
++    this.wake();
++    this.onHover(node);
++  }
++
++  down(e) {
++    if (e.button !== 0 || !this.model) return;
++    const p = this.point(e), node = this.hit(p);
++    const w = this.toWorld(p.x, p.y);
++    this.drag = {node, dx: node ? node.x - w.x : 0, dy: node ? node.y - w.y : 0,
++                 x0: p.x, y0: p.y, x: p.x, y: p.y, moved: false};
++    this.anim = null;
++    try {
++      this.canvas.setPointerCapture(e.pointerId);
++    } catch {}  // a pointer that is already gone
++  }
++
++  move(e) {
++    if (!this.model) return;
++    const p = this.point(e), d = this.drag;
++    if (!d) {
++      this.setHover(this.hit(p));
++      return;
++    }
++    if (!d.moved && Math.hypot(p.x - d.x0, p.y - d.y0) < 4) return;
++    d.moved = true;
++    if (d.node) {
++      const w = this.toWorld(p.x, p.y);
++      this.model.pin(d.node.id, w.x + d.dx, w.y + d.dy);
++      this.startLayout();
++    } else {
++      this.transform.x -= (p.x - d.x) / this.transform.k;
++      this.transform.y -= (p.y - d.y) / this.transform.k;
++    }
++    d.x = p.x;
++    d.y = p.y;
++    this.canvas.style.cursor = 'grabbing';
++    this.wake();
++  }
++
++  up(e, cancelled) {
++    const d = this.drag;
++    this.drag = null;
++    if (!d) return;
++    if (this.canvas.hasPointerCapture(e.pointerId)) {
++      this.canvas.releasePointerCapture(e.pointerId);
++    }
++    this.canvas.style.cursor = this.hovered ? 'pointer' : '';
++    if (d.moved || cancelled) return;
++    this.selected = d.node ? d.node.id : null;
++    this.wake();
++    this.onSelect(d.node);
++  }
++
++  dblclick(e) {
++    e.preventDefault();
++    const node = this.model && this.hit(this.point(e));
++    if (node) this.onOpen(node);
++  }
++
++  wheel(e) {
++    e.preventDefault();
++    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.height : 1;
++    // ctrlKey: a trackpad pinch, whose deltas are small.
++    const rate = e.ctrlKey ? 0.01 : 0.0015;
++    this.zoomAt(Math.exp(-e.deltaY * unit * rate), this.point(e));
++  }
++
++  // Zooms so the world point under `p` stays under it.
++  zoomAt(factor, p) {
++    const t = this.transform, w = this.toWorld(p.x, p.y);
++    t.k = clamp(t.k * factor, K_MIN, K_MAX);
++    t.x = w.x - (p.x - this.width / 2) / t.k;
++    t.y = w.y - (p.y - this.height / 2) / t.k;
++    this.anim = null;
++    this.wake();
++  }
++
++  // --- loop: runs only while the layout moves or the camera animates
++
++  animateTo(to, follow = null) {
++    if (this.still.matches) {  // jump; keep on the node while it settles
++      Object.assign(this.transform, to);
++      this.anim = follow ? {to, follow, jump: true} : null;
++    } else {
++      this.anim = {from: {...this.transform}, to, follow, start: performance.now()};
++    }
++    this.wake();
++  }
++
++  startLayout() {
++    this.layout = true;
++    // shortcut: a model that never reports 0 is stopped after 20 s.
++    this.layoutUntil = performance.now() + 20000;
++    this.wake();
++  }
++
++  wake() {
++    if (!this.raf && this.model) {
++      this.raf = requestAnimationFrame(this.frame);
++      this.running = true;
++    }
++  }
++
++  frame(now) {
++    this.raf = 0;
++    if (!this.model) return;
++    const dt = this.last ? Math.min(50, now - this.last) : 16;
++    this.last = now;
++    if (this.layout) {
++      // Reduced motion: no gliding; the layout jumps to rest (a dragged
++      // node still moves with the pointer).
++      if (this.still.matches && !this.drag) this.model.settle(200);
++      this.layout = now < this.layoutUntil && this.model.step(dt) > 0;
++    }
++    if (this.anim) this.tick(performance.now());
++    this.draw();
++    if (this.layout || this.anim) {
++      this.wake();
++    } else {
++      this.running = false;
++      this.last = 0;
++    }
++  }
++
++  tick(now) {
++    const a = this.anim, t = this.transform;
++    if (a.follow) {
++      a.to.x = a.follow.x;
++      a.to.y = a.follow.y;
++    }
++    if (a.jump) {
++      Object.assign(t, a.to);
++      if (!this.layout) this.anim = null;
++      return;
++    }
++    const e = clamp((now - a.start) / 420, 0, 1), s = 1 - (1 - e) ** 3;
++    t.k = a.from.k * (a.to.k / a.from.k) ** s;
++    t.x = a.from.x + (a.to.x - a.from.x) * s;
++    t.y = a.from.y + (a.to.y - a.from.y) * s;
++    if (e === 1) this.anim = null;
++  }
++
++  // --- drawing
++
++  readTheme() {
++    const theme = {...THEMES[this.dark.matches ? 'dark' : 'light']};
++    const style = getComputedStyle(this.canvas);
++    for (const key of ['bg', 'ink', 'muted', 'line', 'site', 'page', 'question', 'accent']) {
++      const value = style.getPropertyValue('--gx-' + key).trim();
++      if (value) theme[key] = value;
++    }
++    this.theme = theme;
++    this.pageFills = [];
++    this.pageRims = [];
++  }
++
++  fill(node) {
++    if (node.kind === 'site') return this.theme.site;
++    if (node.kind === 'question') return this.theme.question;
++    let h = this.hues.get(node);
++    if (h === undefined) {
++      const host = hostOf(node);
++      this.hues.set(node, h = host ? hue(host) : -1);
++    }
++    if (h < 0) return this.theme.page;
++    return this.pageFills[h] ||
++        (this.pageFills[h] = `hsl(${h} ${this.theme.pageS}% ${this.theme.pageL}%)`);
++  }
++
++  // The outline: a darker rim of a page's hue, else the background.
++  rim(node) {
++    const h = this.hues.get(node), th = this.theme;
++    if (node.kind !== 'page' || !th.rimL || h === undefined || h < 0) return th.bg;
++    return this.pageRims[h] || (this.pageRims[h] = `hsl(${h} ${th.pageS}% ${th.rimL}%)`);
++  }
++
++  shape(node, x, y, r) {
++    if (node.kind === 'question') {
++      const d = r * 1.2;
++      this.ctx.moveTo(x, y - d);
++      this.ctx.lineTo(x + d, y);
++      this.ctx.lineTo(x, y + d);
++      this.ctx.lineTo(x - d, y);
++      this.ctx.closePath();
++    } else {
++      this.ctx.moveTo(x + r, y);
++      this.ctx.arc(x, y, r, 0, TAU);
++    }
++  }
++
++  ring(x, y, r, colour, width) {
++    const ctx = this.ctx;
++    ctx.beginPath();
++    ctx.arc(x, y, r, 0, TAU);
++    ctx.strokeStyle = colour;
++    ctx.lineWidth = width;
++    ctx.stroke();
++  }
++
++  draw() {
++    if (!this.model) return;
++    const start = performance.now();
++    const {ctx, theme: th, width: W, height: H} = this, k = this.transform.k;
++    const ox = W / 2 - this.transform.x * k, oy = H / 2 - this.transform.y * k;
++    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
++    ctx.globalAlpha = 1;
++    ctx.fillStyle = th.bg;
++    ctx.fillRect(0, 0, W, H);
++    this.drawGrid(ox, oy, k);
++    const dim = this.highlight.size > 0;
++    this.drawEdges(ox, oy, k, dim);
++
++    // Nodes on screen, batched by fill; marked ones (and questions) on top.
++    const shown = [], front = [], groups = new Map();  // fill -> [rim, x, y, r, ...]
++    const marked = id => id === this.hovered || id === this.selected || this.highlight.has(id);
++    for (const n of this.model.nodes) {
++      const r = this.screenRadius(n), x = n.x * k + ox, y = n.y * k + oy;
++      if (x + r < 0 || x - r > W || y + r < 0 || y - r > H) continue;
++      shown.push(n);
++      if (marked(n.id) || n.kind === 'question') {
++        front.push(n);
++        continue;
++      }
++      const fill = this.fill(n);
++      let group = groups.get(fill);
++      if (!group) groups.set(fill, group = [this.rim(n)]);
++      group.push(x, y, r);
++    }
++    const sites = groups.get(th.site);  // sites over their pages
++    if (sites) {
++      groups.delete(th.site);
++      groups.set(th.site, sites);
++    }
++    ctx.lineWidth = 1 / this.dpr;  // one device pixel: a wider stroke of many arcs is slow
++    ctx.globalAlpha = dim ? DIM : 1;
++    for (const [fill, g] of groups) {
++      ctx.beginPath();
++      for (let i = 1; i < g.length; i += 3) {
++        ctx.moveTo(g[i] + g[i + 2], g[i + 1]);
++        ctx.arc(g[i], g[i + 1], g[i + 2], 0, TAU);
++      }
++      ctx.fillStyle = fill;
++      if (fill !== th.site) {
++        ctx.fill();
++        ctx.strokeStyle = g[0];
++        ctx.stroke();
++        continue;
++      }
++      // Sites are hollow: a tint and a ring, so their pages stay the content.
++      ctx.globalAlpha = (dim ? DIM : 1) * SITE_TINT;
++      ctx.fill();
++      ctx.globalAlpha = dim ? DIM : 1;
++      ctx.strokeStyle = fill;
++      ctx.lineWidth = 1.5;
++      for (let i = 1; i < g.length; i += 3) {  // one by one: a wide stroke of many arcs is slow
++        ctx.beginPath();
++        ctx.arc(g[i], g[i + 1], g[i + 2] - 0.75, 0, TAU);
++        ctx.stroke();
++      }
++    }
++    ctx.globalAlpha = 1;
++    const rank = n => n.id === this.hovered ? 3 : n.id === this.selected ? 2 : 1;
++    front.sort((a, b) => rank(a) - rank(b));
++    ctx.textAlign = 'center';
++    ctx.textBaseline = 'middle';
++    for (const n of front) {
++      const r = this.screenRadius(n), x = n.x * k + ox, y = n.y * k + oy;
++      const lit = this.highlight.has(n.id);
++      const hollow = n.kind === 'site' && !lit;
++      ctx.beginPath();
++      this.shape(n, x, y, hollow ? r - 0.75 : r);
++      ctx.fillStyle = lit ? th.accent : this.fill(n);
++      ctx.globalAlpha = hollow ? SITE_TINT : 1;
++      ctx.fill();
++      ctx.globalAlpha = 1;
++      ctx.lineWidth = hollow ? 1.5 : 1;
++      ctx.strokeStyle = hollow ? th.site : lit ? th.bg : this.rim(n);
++      ctx.stroke();
++      let outer = n.kind === 'question' ? r * 1.2 : r;
++      if (lit) {
++        this.ring(x, y, outer + 3.5, th.accent, 1.5);
++        outer += 3.5;
++      }
++      if (n.id === this.selected) {
++        this.ring(x, y, outer + 3.5, th.ink, 2);
++      } else if (n.id === this.hovered) {
++        this.ring(x, y, outer + 3, th.muted, 1.5);
++      }
++      const mark = lit && this.numbers.has(n.id) ? String(this.numbers.get(n.id)) :
++          n.kind === 'question' ? '?' : '';
++      if (mark) {
++        ctx.fillStyle = th.bg;
++        ctx.font = `600 ${Math.round(clamp(r * 1.1, 9, 14))}px system-ui, sans-serif`;
++        ctx.fillText(mark, x, y + 0.5);
++      }
++    }
++    this.shown = shown;
++    this.debugLabels = this.drawLabels(shown, ox, oy, k, dim);
++
++    const ms = performance.now() - start;
++    const f = this.debugFrames;
++    f.count++;
++    f.lastMs = ms;
++    f.maxMs = Math.max(f.maxMs, ms);
++  }
++
++  // A quiet dot grid that moves with the world; its step stays 28..57 px.
++  // Whole device pixels keep the dots crisp.
++  drawGrid(ox, oy, k) {
++    const ctx = this.ctx, d = this.dpr;
++    const step = Math.round(2 ** Math.round(Math.log2(40 / k)) * k * d);  // device px
++    const dot = Math.max(1, Math.round(1.5 * d));
++    const mod = v => ((Math.round(v - dot / 2) % step) + step) % step;
++    const W = this.canvas.width, H = this.canvas.height, x0 = mod(ox * d), y0 = mod(oy * d);
++    ctx.setTransform(1, 0, 0, 1, 0, 0);
++    ctx.fillStyle = this.theme.line;
++    for (let x = x0; x < W; x += step) {
++      for (let y = y0; y < H; y += step) ctx.fillRect(x, y, dot, dot);
++    }
++    ctx.setTransform(d, 0, 0, d, 0, 0);
++  }
++
++  // One-pixel kinds are stroked as one path; wider kinds edge by edge: one
++  // wide path of 1,500 segments costs ~30 ms of raster at pixel ratio 2.
++  // With a highlight, edges outside it are dimmed.
++  drawEdges(ox, oy, k, dim) {
++    const ctx = this.ctx, th = this.theme, W = this.width, H = this.height;
++    const lines = {}, heads = {};  // style key, + '~' when dimmed -> flat coordinates
++    const list = (set, key) => set[key] || (set[key] = []);
++    const get = ref => typeof ref === 'object' ? ref : this.model.get(ref);
++    const near = id => id === this.hovered || id === this.selected;
++    for (const e of this.model.edges) {
++      const a = get(e.source), b = get(e.target);
++      if (!a || !b) continue;
++      const x1 = a.x * k + ox, y1 = a.y * k + oy, x2 = b.x * k + ox, y2 = b.y * k + oy;
++      if (Math.max(x1, x2) < 0 || Math.min(x1, x2) > W ||
++          Math.max(y1, y2) < 0 || Math.min(y1, y2) > H) {
++        continue;
++      }
++      let key = e.kind === 'related' ?
++          'related' + clamp(Math.floor((e.weight || 0) * 4), 0, 3) : e.kind;
++      if (!EDGE[key]) key = 'on-site';
++      if (key !== 'source') {
++        if (near(a.id) || near(b.id)) key = 'hot';
++        else if (dim && !(this.highlight.has(a.id) && this.highlight.has(b.id))) key += '~';
++      }
++      list(lines, key).push(x1, y1, x2, y2);
++      if (e.kind === 'nav') {
++        const len = Math.hypot(x2 - x1, y2 - y1), rb = this.screenRadius(b) + 1.5;
++        if (len > rb + 8) {
++          const ux = (x2 - x1) / len, uy = (y2 - y1) / len;
++          const tx = x2 - ux * rb, ty = y2 - uy * rb;
++          list(heads, key).push(tx, ty, tx - ux * 7 - uy * 3.5, ty - uy * 7 + ux * 3.5,
++                                tx - ux * 7 + uy * 3.5, ty - uy * 7 - ux * 3.5);
++        }
++      }
++    }
++    ctx.lineCap = 'round';
++    for (const dimmed of ['~', '']) {
++      for (const kind in EDGE) {
++        const [colour, width, alpha] = EDGE[kind];
++        const l = lines[kind + dimmed], h = heads[kind + dimmed];
++        ctx.globalAlpha = alpha * (dimmed ? DIM : 1);
++        ctx.strokeStyle = ctx.fillStyle = th[colour];
++        ctx.lineWidth = width || 1 / this.dpr;
++        if (l && !width) ctx.beginPath();
++        for (let i = 0; l && i < l.length; i += 4) {
++          if (width) ctx.beginPath();
++          ctx.moveTo(l[i], l[i + 1]);
++          ctx.lineTo(l[i + 2], l[i + 3]);
++          if (width) ctx.stroke();
++        }
++        if (l && !width) ctx.stroke();
++        if (h) {
++          ctx.beginPath();
++          for (let i = 0; i < h.length; i += 6) {
++            ctx.moveTo(h[i], h[i + 1]);
++            ctx.lineTo(h[i + 2], h[i + 3]);
++            ctx.lineTo(h[i + 4], h[i + 5]);
++            ctx.closePath();
++          }
++          ctx.fill();
++        }
++      }
++    }
++    ctx.globalAlpha = 1;
++  }
++
++  // Labels right of their node: marked ones always; then questions, sites
++  // (largest first) and, when zoomed in, pages; a label that would cover
++  // one already drawn is skipped; with a highlight the others are dimmed.
++  // Returns the number drawn.
++  drawLabels(shown, ox, oy, k, dim) {
++    const ctx = this.ctx, th = this.theme, placed = [], forced = [], rest = [];
++    for (const n of shown) {
++      if (n.id === this.hovered || n.id === this.selected || this.highlight.has(n.id)) {
++        forced.push(n);
++      } else if (n.kind !== 'page' || k >= LABEL_K) {
++        rest.push(n);
++      }
++    }
++    const order = n => n.id === this.hovered ? 3 : n.id === this.selected ? 2 : 1;
++    forced.sort((a, b) => order(b) - order(a));
++    const weight = n => (n.kind === 'question' ? 2e9 : n.kind === 'site' ? 1e9 : 0) + (n.size || 0);
++    rest.sort((a, b) => weight(b) - weight(a));
++    ctx.textAlign = 'left';
++    ctx.textBaseline = 'middle';
++    ctx.lineJoin = 'round';
++    ctx.lineWidth = 3;
++    ctx.strokeStyle = th.bg;
++    for (const n of forced) {  // labels keep off the marked nodes
++      const r = this.screenRadius(n) + 2, x = n.x * k + ox, y = n.y * k + oy;
++      placed.push([x - r, y - r, x + r, y + r]);
++    }
++    const free = b => b[2] > 0 && b[0] < this.width && b[3] > 0 && b[1] < this.height &&
++        !placed.some(o => b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3]);
++    const all = forced.concat(rest);
++    let count = 0;
++    for (let i = 0; i < all.length; i++) {
++      const n = all[i], strong = i < forced.length;
++      const font = strong ? FOCUS_FONT : n.kind === 'page' ? FONT : SITE_FONT;
++      const r = this.screenRadius(n) * (n.kind === 'question' ? 1.2 : 1);
++      const cx = n.x * k + ox, y = n.y * k + oy;
++      ctx.font = font;
++      const {text, w} = this.labelText(n, font);
++      if (!text) continue;
++      // Right of the node, else left, below or above; marked labels are
++      // drawn anyway (right).
++      const spots = [[cx + r + 5, y], [cx - r - 5 - w, y], [cx + r + 5, y + r + 9], [cx + r + 5, y - r - 9]];
++      let box = null, x = 0, ly = 0;
++      for (const [sx, sy] of spots) {
++        const b = [sx - 2, sy - 8, sx + w + 2, sy + 8];
++        if (free(b)) {
++          [box, x, ly] = [b, sx, sy];
++          break;
++        }
++      }
++      if (!box) {
++        if (!strong) continue;
++        [x, ly] = spots[0];
++        box = [x - 2, ly - 8, x + w + 2, ly + 8];
++      }
++      placed.push(box);
++      ctx.globalAlpha = dim && !strong ? DIM : 1;
++      ctx.strokeText(text, x, ly);
++      ctx.fillStyle = strong || n.kind !== 'page' ? th.ink : th.muted;
++      ctx.fillText(text, x, ly);
++      count++;
++    }
++    ctx.globalAlpha = 1;
++    return count;
++  }
++
++  // The label cut to fit, with an ellipsis; cached for each node and font.
++  labelText(node, font) {
++    const label = String(node.label || '').replace(/\s+/g, ' ').trim();
++    const cached = this.texts.get(node);
++    if (cached && cached.label === label && cached.font === font) return cached;
++    const max = node.kind === 'page' ? 220 : 190;
++    let text = label, w = this.ctx.measureText(text).width;
++    if (w > max) {
++      let lo = 0, hi = label.length;
++      while (lo < hi) {  // the longest prefix that fits with the ellipsis
++        const mid = (lo + hi + 1) >> 1;
++        if (this.ctx.measureText(label.slice(0, mid).trimEnd() + '…').width <= max) lo = mid;
++        else hi = mid - 1;
++      }
++      text = label.slice(0, lo).trimEnd() + '…';
++      w = this.ctx.measureText(text).width;
++    }
++    const entry = {label, font, text, w};
++    this.texts.set(node, entry);
++    return entry;
++  }
++}
++)CARACOL";
++
++}  // namespace caracol
+diff --git a/chrome/browser/caracol/ui/graph_view_js.h b/chrome/browser/caracol/ui/graph_view_js.h
+new file mode 100644
+index 0000000000..1aad1d63c4
+--- /dev/null
++++ b/chrome/browser/caracol/ui/graph_view_js.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_UI_GRAPH_VIEW_JS_H_
++#define CHROME_BROWSER_CARACOL_UI_GRAPH_VIEW_JS_H_
++
++namespace caracol {
++
++// graph_view.js: the GraphView module of chrome://caracol/ask (canvas 2D
++// drawing and pointer input of the graph explorer). One raw string; the
++// harness (caracol/harness/ask/graph/view_run.py) extracts it.
++extern const char kGraphViewJs[];
++
++}  // namespace caracol
++
++#endif  // CHROME_BROWSER_CARACOL_UI_GRAPH_VIEW_JS_H_
 diff --git a/chrome/browser/caracol/ui/settings_input.cc b/chrome/browser/caracol/ui/settings_input.cc
 new file mode 100644
-index 0000000000..1866d9d078
+index 0000000000..de62b19562
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/settings_input.cc
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,316 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -4901,6 +7358,34 @@ index 0000000000..1866d9d078
 +  return std::string(trimmed);
 +}
 +
++std::optional<std::string> ParseGraphHost(const base::Value& value) {
++  const std::string* text = value.GetIfString();
++  if (!text || text->empty() || text->size() > kMaxGraphHost) {
++    return std::nullopt;
++  }
++  std::string host = base::ToLowerASCII(*text);
++  for (char c : host) {
++    if (!base::IsAsciiLower(c) && !base::IsAsciiDigit(c) &&
++        std::string_view(".-_[]:").find(c) == std::string_view::npos) {
++      return std::nullopt;
++    }
++  }
++  return host;
++}
++
++std::optional<GURL> ParseGraphUrl(const base::Value& value) {
++  const std::string* text = value.GetIfString();
++  if (!text || text->size() > kMaxGraphUrl) {
++    return std::nullopt;
++  }
++  GURL url(*text);
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || url.has_username() ||
++      url.has_password()) {
++    return std::nullopt;
++  }
++  return url;
++}
++
 +std::optional<double> ParseAskEntryTime(const base::Value& value) {
 +  if (!value.is_int() && !value.is_double()) {
 +    return std::nullopt;
@@ -5004,10 +7489,10 @@ index 0000000000..1866d9d078
 +}  // namespace caracol::settings
 diff --git a/chrome/browser/caracol/ui/settings_input.h b/chrome/browser/caracol/ui/settings_input.h
 new file mode 100644
-index 0000000000..6777032256
+index 0000000000..75b496edde
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/settings_input.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,99 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -5022,6 +7507,7 @@ index 0000000000..6777032256
 +#include "base/time/time.h"
 +#include "base/values.h"
 +#include "chrome/browser/caracol/intelligence/chat_types.h"
++#include "url/gurl.h"
 +
 +// Validation of every value that chrome://caracol sends to the browser. The
 +// page is trusted UI, but the browser still checks types, sizes and formats
@@ -5035,6 +7521,8 @@ index 0000000000..6777032256
 +inline constexpr size_t kMaxName = 100;
 +inline constexpr size_t kMaxBaseUrl = 2048;
 +inline constexpr size_t kMaxQuestionChars = 2000;
++inline constexpr size_t kMaxGraphHost = 253;
++inline constexpr size_t kMaxGraphUrl = 2048;
 +
 +// "off" | "read_only" | "read_write", else nullopt.
 +std::optional<std::string> ParseTabFsMode(const base::Value& value);
@@ -5073,6 +7561,15 @@ index 0000000000..6777032256
 +// The `at` of an ask history entry (JS ms): a finite number >= 0.
 +std::optional<double> ParseAskEntryTime(const base::Value& value);
 +
++// The host of caracolGraphSite (graph_explorer.md section 2), as stored in
++// Site.host: 1..kMaxGraphHost chars of a-z 0-9 . - _ (and [ ] : of an IPv6
++// literal), lower-cased. Non-ASCII hosts arrive as punycode.
++std::optional<std::string> ParseGraphHost(const base::Value& value);
++
++// The url of caracolGraphRelated: an http or https URL of at most
++// kMaxGraphUrl chars that GURL parses, without user name or password.
++std::optional<GURL> ParseGraphUrl(const base::Value& value);
++
 +// Profile ids: "anthropic", "local" or "custom-<letters, digits, '-'>",
 +// at most 64 chars.
 +bool IsValidProfileId(std::string_view id);
@@ -5097,10 +7594,10 @@ index 0000000000..6777032256
 +#endif  // CHROME_BROWSER_CARACOL_UI_SETTINGS_INPUT_H_
 diff --git a/chrome/browser/caracol/ui/settings_input_unittest.cc b/chrome/browser/caracol/ui/settings_input_unittest.cc
 new file mode 100644
-index 0000000000..78946ef7ea
+index 0000000000..0c97119068
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/settings_input_unittest.cc
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,263 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -5226,6 +7723,59 @@ index 0000000000..78946ef7ea
 +  EXPECT_FALSE(ParseQuestion(base::Value("a\rb")));
 +  EXPECT_FALSE(ParseQuestion(base::Value("a\x7f" "b")));
 +  EXPECT_FALSE(ParseQuestion(base::Value(42)));
++}
++
++TEST(CaracolSettingsInputTest, GraphHost) {
++  EXPECT_EQ(ParseGraphHost(base::Value("en.wikipedia.org")),
++            "en.wikipedia.org");
++  EXPECT_EQ(ParseGraphHost(base::Value("Example.COM")), "example.com");
++  EXPECT_EQ(ParseGraphHost(base::Value("xn--bcher-kva.de")),
++            "xn--bcher-kva.de");
++  EXPECT_EQ(ParseGraphHost(base::Value("127.0.0.1")), "127.0.0.1");
++  EXPECT_EQ(ParseGraphHost(base::Value("[::1]")), "[::1]");
++  EXPECT_EQ(ParseGraphHost(base::Value("my_host.local")), "my_host.local");
++  EXPECT_EQ(ParseGraphHost(base::Value(std::string(253, 'a'))),
++            std::string(253, 'a'));
++  EXPECT_FALSE(ParseGraphHost(base::Value("")));
++  EXPECT_FALSE(ParseGraphHost(base::Value(" a.com")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("exa mple.com")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("a.com/x")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("a.com\\x")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("https://a.com")));
++  EXPECT_FALSE(ParseGraphHost(base::Value(std::string(254, 'a'))));
++  EXPECT_FALSE(ParseGraphHost(base::Value("a\x01" "b.com")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("a.com\n")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("a\x7f" ".com")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("bücher.de")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("*.a.com")));
++  EXPECT_FALSE(ParseGraphHost(base::Value("a.com%00")));
++  EXPECT_FALSE(ParseGraphHost(base::Value(1)));
++  EXPECT_FALSE(ParseGraphHost(base::Value()));
++}
++
++TEST(CaracolSettingsInputTest, GraphUrl) {
++  EXPECT_EQ(ParseGraphUrl(base::Value("https://en.wikipedia.org/wiki/X")),
++            GURL("https://en.wikipedia.org/wiki/X"));
++  EXPECT_EQ(ParseGraphUrl(base::Value("http://localhost:8080/a?b=1#c")),
++            GURL("http://localhost:8080/a?b=1#c"));
++  const std::string prefix = "https://a.com/";
++  EXPECT_TRUE(ParseGraphUrl(
++      base::Value(prefix + std::string(2048 - prefix.size(), 'p'))));
++  EXPECT_FALSE(ParseGraphUrl(
++      base::Value(prefix + std::string(2049 - prefix.size(), 'p'))));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("not a url")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("https://")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("http://a b.com/")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("ftp://a.com/x")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("file:///etc/passwd")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("javascript:alert(1)")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("chrome://caracol/ask")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("data:text/html,x")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("https://user:pw@a.com/")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value("https://user@a.com/")));
++  EXPECT_FALSE(ParseGraphUrl(base::Value(1)));
++  EXPECT_FALSE(ParseGraphUrl(base::Value()));
 +}
 +
 +TEST(CaracolSettingsInputTest, AskEntryTime) {

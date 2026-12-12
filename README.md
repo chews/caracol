@@ -10,6 +10,12 @@ additions:
 | **Intelligence** | One place for AI endpoints: Anthropic, any OpenAI- or Anthropic-style endpoint, Ollama, or a local model on this Mac. | The local model runs in a Chromium utility process that exits when idle |
 | **TabFS** | Your tabs, windows and page content as files in a Finder folder. | A File Provider extension that talks to the browser over XPC |
 
+`chrome://caracol/ask` puts them together: ask a question about the pages you read, get an
+answer with its sources (from the local model or your own endpoint), and explore the memory
+as a graph of sites, pages and related pages.
+
+![The memory graph on chrome://caracol/ask](docs/img/graph-explorer-answer.png)
+
 Each addition is **off by default**. Turn it on at `chrome://caracol`. Start the
 app with `--disable-features=Caracol` and no Caracol code runs at all.
 

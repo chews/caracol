@@ -198,6 +198,25 @@ tabfs `caracol::tabfs::TabFsServiceFactory` (in `tabfs:impl`).
 - Page: "Previous questions" list (`<details>` per entry: answer, source links, Ask again,
   Remove; Clear history with a confirm). Plain DOM, `textContent` / Text nodes only; source links only for http(s), with
   `target=_blank rel=noopener`; `aria-live` answer; Enter asks, Shift+Enter is a new line.
+- Graph explorer (2026-12-11, full contract `graph_explorer.md`): the right part of the ask page.
+  - Paths (same data source, request filter lists them by name): `graph_model.js`
+    (`ui/graph_model_js.cc`, `kGraphModelJs`) and `graph_view.js` (`ui/graph_view_js.cc`,
+    `kGraphViewJs`), ES modules that `ask.js` loads with `import()`; CSS stays in `caracol.css`.
+  - Handler `ui/caracol_graph_handler.cc` (`CaracolGraphHandler`), messages (each rejects with one
+    line when memory is off or not ready, or the input is invalid):
+    `caracolGraphOverview()` → `{totals:{pages,sites,chunks}, sites:[{host,pages,lastSeen}]}`;
+    `caracolGraphSite(host)` → `{host, pages:[{url,title,lastSeen,visits}], more}`;
+    `caracolGraphRelated(url)` → `{page:{url,title,host,lastSeen,visits,textLen},
+    related:[{url,title,host,score}], linked:[{url,title,host,dir}]}` (unknown url: "not in
+    memory"). Input: `settings::ParseGraphHost` (1..253 chars, `a-z 0-9 . - _ [ ] :` after
+    lower-casing), `settings::ParseGraphUrl` (≤ 2,048 chars, GURL-valid, http/https, no user or
+    password). Replies after the page closes are dropped (weak pointer reset in
+    `OnJavascriptDisallowed`). Find uses `caracolSearchMemory`; ask uses the `caracolAsk` reply.
+  - Limits: 200 sites, 100 pages of a site (`more` = the rest), 12 related, 12 linked; 600 nodes
+    in view (oldest unpinned, unselected, unhighlighted first). Statements in `memory_store.md`
+    §11, each with `LIMIT` and the 15 s store timeout.
+  - Privacy: reads only; needs memory, not intelligence; nothing new is stored (the view is not
+    saved); no remote resource; all titles, hosts and urls are canvas text or `textContent`.
 
 ## 5. HelperSupervisor (`supervisor/helper_supervisor.h`)
 

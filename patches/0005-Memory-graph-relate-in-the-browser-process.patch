@@ -8,10 +8,10 @@ built from relate v1.5.0) on a background sequence: full-text, vector and graph 
 
 diff --git a/chrome/browser/caracol/memory/BUILD.gn b/chrome/browser/caracol/memory/BUILD.gn
 new file mode 100644
-index 0000000000..f56eecb84c
+index 0000000000..093fa5f536
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/BUILD.gn
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,123 @@
 +# Copyright 2026 The Caracol Authors
 +# SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -23,6 +23,8 @@ index 0000000000..f56eecb84c
 +  sources = [
 +    "ask_history.cc",
 +    "ask_history.h",
++    "memory_graph.cc",
++    "memory_graph.h",
 +    "memory_limits.h",
 +    "memory_policy.cc",
 +    "memory_policy.h",
@@ -102,6 +104,7 @@ index 0000000000..f56eecb84c
 +  testonly = true
 +  sources = [
 +    "ask_history_unittest.cc",
++    "memory_graph_unittest.cc",
 +    "memory_policy_unittest.cc",
 +    "memory_queries_unittest.cc",
 +    "memory_stale_writer_unittest.cc",
@@ -116,6 +119,7 @@ index 0000000000..f56eecb84c
 +    ":store",
 +    "//base",
 +    "//base/test:test_support",
++    "//testing/gmock",
 +    "//testing/gtest",
 +    "//url",
 +  ]
@@ -340,6 +344,338 @@ index 0000000000..131bdb810f
 +  EXPECT_EQ(At(history[2]), 5);
 +  history = RemoveAskEntriesOfSite(std::move(history), "127.0.0.1");
 +  ASSERT_EQ(history.size(), 2u);
++}
++
++}  // namespace
++}  // namespace caracol::memory
+diff --git a/chrome/browser/caracol/memory/memory_graph.cc b/chrome/browser/caracol/memory/memory_graph.cc
+new file mode 100644
+index 0000000000..7482f3ada1
+--- /dev/null
++++ b/chrome/browser/caracol/memory/memory_graph.cc
+@@ -0,0 +1,148 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/memory/memory_graph.h"
++
++#include <algorithm>
++
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/string_util.h"
++
++namespace caracol::memory {
++
++const char kGraphMemoryOff[] = "Memory is off. Turn it on in Settings.";
++const char kGraphNotReady[] =
++    "Memory is not ready yet. Try again in a moment.";
++const char kGraphNotInMemory[] = "not in memory";
++
++namespace {
++
++constexpr size_t kMaxErrorBytes = 300;
++
++std::string Text(const base::Value& value) {
++  const std::string* s = AsString(value);
++  return s ? *s : std::string();
++}
++
++int Count(const base::Value& value) {
++  return base::saturated_cast<int>(AsInt64(value).value_or(0));
++}
++
++double Millis(const base::Value& value) {
++  return static_cast<double>(AsInt64(value).value_or(0));
++}
++
++// Rows of `result` with `columns` cells and a string first cell.
++template <typename Fn>
++void EachRow(const QueryResult& result, size_t columns, Fn fn) {
++  for (const base::ListValue& row : result.rows) {
++    if (row.size() == columns && AsString(row[0])) {
++      fn(row);
++    }
++  }
++}
++
++}  // namespace
++
++std::string GraphErrorLine(std::string_view text) {
++  std::string line(text);
++  for (char& c : line) {
++    if (c == '\n' || c == '\r' || c == '\t') {
++      c = ' ';
++    }
++  }
++  return std::string(base::TruncateUTF8ToByteSize(
++      base::TrimWhitespaceASCII(line, base::TRIM_ALL), kMaxErrorBytes));
++}
++
++base::DictValue GraphOverviewResult(const QueryResult& totals,
++                                    const QueryResult& sites) {
++  // [pages, sites, chunks]
++  const bool valid = totals.rows.size() == 1 && totals.rows[0].size() == 3;
++  auto cell = [&totals, valid](size_t i) {
++    return valid ? Count(totals.rows[0][i]) : 0;
++  };
++  base::DictValue counts = base::DictValue()
++                               .Set("pages", cell(0))
++                               .Set("sites", cell(1))
++                               .Set("chunks", cell(2));
++  base::ListValue list;
++  // [host, pages, lastSeen]
++  EachRow(sites, 3, [&list](const base::ListValue& row) {
++    list.Append(base::DictValue()
++                    .Set("host", Text(row[0]))
++                    .Set("pages", Count(row[1]))
++                    .Set("lastSeen", Millis(row[2])));
++  });
++  return base::DictValue()
++      .Set("totals", std::move(counts))
++      .Set("sites", std::move(list));
++}
++
++base::DictValue GraphSiteResult(std::string_view host,
++                                const QueryResult& pages) {
++  base::ListValue list;
++  int total = 0;
++  // [url, title, lastSeen, visits, total]
++  EachRow(pages, 5, [&list, &total](const base::ListValue& row) {
++    list.Append(base::DictValue()
++                    .Set("url", Text(row[0]))
++                    .Set("title", Text(row[1]))
++                    .Set("lastSeen", Millis(row[2]))
++                    .Set("visits", Count(row[3])));
++    total = std::max(total, Count(row[4]));
++  });
++  int more = std::max(0, total - base::saturated_cast<int>(list.size()));
++  return base::DictValue()
++      .Set("host", host)
++      .Set("pages", std::move(list))
++      .Set("more", more);
++}
++
++base::expected<base::DictValue, std::string> GraphRelatedResult(
++    const QueryResult& page,
++    const QueryResult& related,
++    const QueryResult& linked) {
++  // [url, title, host, lastSeen, visits, textLen]
++  if (page.rows.empty() || page.rows[0].size() != 6 ||
++      !AsString(page.rows[0][0])) {
++    return base::unexpected(std::string(kGraphNotInMemory));
++  }
++  const base::ListValue& row = page.rows[0];
++  base::DictValue facts = base::DictValue()
++                              .Set("url", Text(row[0]))
++                              .Set("title", Text(row[1]))
++                              .Set("host", Text(row[2]))
++                              .Set("lastSeen", Millis(row[3]))
++                              .Set("visits", Count(row[4]))
++                              .Set("textLen", Count(row[5]));
++  base::ListValue neighbours;
++  // [url, title, host, score]
++  EachRow(related, 4, [&neighbours](const base::ListValue& r) {
++    neighbours.Append(
++        base::DictValue()
++            .Set("url", Text(r[0]))
++            .Set("title", Text(r[1]))
++            .Set("host", Text(r[2]))
++            .Set("score", std::clamp(AsDouble(r[3]).value_or(0), 0.0, 1.0)));
++  });
++  base::ListValue chain;
++  // [url, title, host, dir]
++  EachRow(linked, 4, [&chain](const base::ListValue& r) {
++    std::string dir = Text(r[3]);
++    if (dir != "next" && dir != "prev") {
++      return;
++    }
++    chain.Append(base::DictValue()
++                     .Set("url", Text(r[0]))
++                     .Set("title", Text(r[1]))
++                     .Set("host", Text(r[2]))
++                     .Set("dir", std::move(dir)));
++  });
++  return base::DictValue()
++      .Set("page", std::move(facts))
++      .Set("related", std::move(neighbours))
++      .Set("linked", std::move(chain));
++}
++
++}  // namespace caracol::memory
+diff --git a/chrome/browser/caracol/memory/memory_graph.h b/chrome/browser/caracol/memory/memory_graph.h
+new file mode 100644
+index 0000000000..319169b457
+--- /dev/null
++++ b/chrome/browser/caracol/memory/memory_graph.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#ifndef CHROME_BROWSER_CARACOL_MEMORY_MEMORY_GRAPH_H_
++#define CHROME_BROWSER_CARACOL_MEMORY_MEMORY_GRAPH_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/types/expected.h"
++#include "base/values.h"
++#include "chrome/browser/caracol/memory/memory_queries.h"
++
++// The graph explorer's results (contract graph_explorer.md section 2) from
++// the rows of memory_store.md section 11. Pure; tested in caracol_unittests.
++// Times are epoch ms as doubles, counts ints; a null string is "".
++namespace caracol::memory {
++
++// The one-line errors the page shows.
++// As the ask handler words them.
++extern const char kGraphMemoryOff[];    // "Memory is off. Turn it on in ..."
++extern const char kGraphNotReady[];     // "Memory is not ready yet. ..."
++extern const char kGraphNotInMemory[];  // "not in memory"
++
++// `text` on one line (line breaks and tabs to spaces), at most 300 bytes.
++std::string GraphErrorLine(std::string_view text);
++
++// kGraphTotalsQuery + kGraphSitesQuery ->
++// {totals:{pages,sites,chunks}, sites:[{host,pages,lastSeen}]}.
++base::DictValue GraphOverviewResult(const QueryResult& totals,
++                                    const QueryResult& sites);
++
++// kGraphSitePagesQuery -> {host, pages:[{url,title,lastSeen,visits}], more};
++// more = total - pages returned. No rows (unknown host): no pages, more 0.
++base::DictValue GraphSiteResult(std::string_view host,
++                                const QueryResult& pages);
++
++// kGraphPageQuery + kGraphRelatedQuery + kGraphLinkedQuery ->
++// {page:{url,title,host,lastSeen,visits,textLen},
++//  related:[{url,title,host,score}], linked:[{url,title,host,dir}]}.
++// No page row: kGraphNotInMemory. score is clamped to [0, 1]; a linked row
++// whose dir is not "next" or "prev" is dropped.
++base::expected<base::DictValue, std::string> GraphRelatedResult(
++    const QueryResult& page,
++    const QueryResult& related,
++    const QueryResult& linked);
++
++}  // namespace caracol::memory
++
++#endif  // CHROME_BROWSER_CARACOL_MEMORY_MEMORY_GRAPH_H_
+diff --git a/chrome/browser/caracol/memory/memory_graph_unittest.cc b/chrome/browser/caracol/memory/memory_graph_unittest.cc
+new file mode 100644
+index 0000000000..3935d5cd36
+--- /dev/null
++++ b/chrome/browser/caracol/memory/memory_graph_unittest.cc
+@@ -0,0 +1,116 @@
++// Copyright 2026 The Caracol Authors
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++#include "chrome/browser/caracol/memory/memory_graph.h"
++
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/test/values_test_util.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++namespace caracol::memory {
++namespace {
++
++using base::test::IsJson;
++
++// Rows as the store gives them: epoch ms above 2^31 arrive as doubles.
++QueryResult Rows(std::string_view json) {
++  QueryResult result;
++  for (base::Value& row : base::test::ParseJsonList(json)) {
++    result.rows.push_back(std::move(row).TakeList());
++  }
++  return result;
++}
++
++TEST(CaracolMemoryGraph, Overview) {
++  QueryResult totals = Rows("[[8740, 2543, 39648]]");
++  QueryResult sites = Rows(R"([["github.com", 676, 1796932814142],
++                               [null, 3, 1796932814142],
++                               ["gizmodo.com", 31, null],
++                               ["short.example", 1]])");
++  EXPECT_THAT(GraphOverviewResult(totals, sites), IsJson(R"({
++      "totals": {"pages": 8740, "sites": 2543, "chunks": 39648},
++      "sites": [{"host": "github.com", "pages": 676, "lastSeen": 1796932814142.0},
++                {"host": "gizmodo.com", "pages": 31, "lastSeen": 0.0}]})"));
++  // An empty store: totals 0, no sites.
++  EXPECT_THAT(GraphOverviewResult(QueryResult(), QueryResult()), IsJson(R"({
++      "totals": {"pages": 0, "sites": 0, "chunks": 0}, "sites": []})"));
++}
++
++TEST(CaracolMemoryGraph, Site) {
++  QueryResult pages = Rows(R"([
++      ["https://bread.org/b", "B", 1796932814142, 2, 5],
++      ["https://bread.org/a", null, 1796932800000, 1, 5]])");
++  EXPECT_THAT(GraphSiteResult("bread.org", pages), IsJson(R"({
++      "host": "bread.org", "more": 3,
++      "pages": [{"url": "https://bread.org/b", "title": "B",
++                 "lastSeen": 1796932814142.0, "visits": 2},
++                {"url": "https://bread.org/a", "title": "",
++                 "lastSeen": 1796932800000.0, "visits": 1}]})"));
++  // Unknown host: no rows, an empty site.
++  EXPECT_THAT(GraphSiteResult("nope.example", QueryResult()), IsJson(R"({
++      "host": "nope.example", "pages": [], "more": 0})"));
++}
++
++TEST(CaracolMemoryGraph, Related) {
++  QueryResult page = Rows(R"([["https://a.example/rust", "Rust",
++      "a.example", 1796932814142, 3, 7200]])");
++  QueryResult related = Rows(R"([
++      ["https://bread.org/b", "B", "bread.org", 0.97],
++      ["https://x.example/", "X", null, 1.0000001],
++      ["https://y.example/", "Y", "y.example", -0.1]])");
++  QueryResult linked = Rows(R"([
++      ["https://n.example/", "N", "n.example", "next"],
++      ["https://p.example/", "", "p.example", "prev"],
++      ["https://q.example/", "Q", "q.example", "sideways"]])");
++  base::expected<base::DictValue, std::string> result =
++      GraphRelatedResult(page, related, linked);
++  ASSERT_TRUE(result.has_value());
++  EXPECT_THAT(*result, IsJson(R"({
++      "page": {"url": "https://a.example/rust", "title": "Rust",
++               "host": "a.example", "lastSeen": 1796932814142.0,
++               "visits": 3, "textLen": 7200},
++      "related": [
++        {"url": "https://bread.org/b", "title": "B", "host": "bread.org", "score": 0.97},
++        {"url": "https://x.example/", "title": "X", "host": "", "score": 1.0},
++        {"url": "https://y.example/", "title": "Y", "host": "y.example", "score": 0.0}],
++      "linked": [
++        {"url": "https://n.example/", "title": "N", "host": "n.example", "dir": "next"},
++        {"url": "https://p.example/", "title": "", "host": "p.example", "dir": "prev"}]})"));
++
++  // A page without chunks or links: empty lists; textLen null -> 0.
++  QueryResult bare = Rows(R"([["https://s.example/", "S", "s.example",
++      1796932814142, 1, null]])");
++  result = GraphRelatedResult(bare, QueryResult(), QueryResult());
++  ASSERT_TRUE(result.has_value());
++  EXPECT_THAT(*result->FindDict("page")->Find("textLen"), IsJson("0"));
++  EXPECT_TRUE(result->FindList("related")->empty());
++  EXPECT_TRUE(result->FindList("linked")->empty());
++}
++
++TEST(CaracolMemoryGraph, RelatedNotInMemory) {
++  base::expected<base::DictValue, std::string> result =
++      GraphRelatedResult(QueryResult(), QueryResult(), QueryResult());
++  ASSERT_FALSE(result.has_value());
++  EXPECT_EQ(result.error(), "not in memory");
++  EXPECT_EQ(GraphRelatedResult(Rows(R"([[null, "", "", 0, 0, 0]])"),
++                               QueryResult(), QueryResult())
++                .error(),
++            kGraphNotInMemory);
++}
++
++TEST(CaracolMemoryGraph, ErrorLine) {
++  EXPECT_EQ(GraphErrorLine("  42N06: syntax\nerror\tat 1\r\n"),
++            "42N06: syntax error at 1");
++  EXPECT_EQ(GraphErrorLine(std::string(500, 'x')).size(), 300u);
++  EXPECT_EQ(kGraphMemoryOff,
++            std::string("Memory is off. Turn it on in Settings."));
++  EXPECT_EQ(kGraphNotReady,
++            std::string("Memory is not ready yet. Try again in a moment."));
 +}
 +
 +}  // namespace
@@ -1175,10 +1511,10 @@ index 0000000000..64ecd2a51e
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_queries.cc b/chrome/browser/caracol/memory/memory_queries.cc
 new file mode 100644
-index 0000000000..9f72325408
+index 0000000000..e5774f9173
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_queries.cc
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,621 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1416,6 +1752,41 @@ index 0000000000..9f72325408
 +    "MATCH (c:Chunk) RETURN count(c) AS chunks";
 +const char kCountPagesQuery[] =
 +    "MATCH (p:Page) RETURN count(p) AS pages";
++const char kGraphTotalsQuery[] =
++    "RETURN COUNT { MATCH (p:Page) } AS pages, COUNT { MATCH (s:Site) "
++    "} AS sites, COUNT { MATCH (c:Chunk) } AS chunks";
++const char kGraphSitesQuery[] =
++    "MATCH (s:Site)<-[:ON_SITE]-(p:Page) WITH s, count(p) AS pages, "
++    "max(p.lastSeen) AS lastSeen RETURN s.host AS host, pages, "
++    "lastSeen ORDER BY pages DESC, host LIMIT 200";
++const char kGraphSitePagesQuery[] =
++    "MATCH (s:Site {host: $host}) WITH s, COUNT { MATCH "
++    "(s)<-[:ON_SITE]-(:Page) } AS total MATCH "
++    "(s)<-[:ON_SITE]-(p:Page) WITH p, total ORDER BY p.lastSeen DESC, "
++    "p.url LIMIT 100 RETURN p.url AS url, p.title AS title, "
++    "p.lastSeen AS lastSeen, COUNT { MATCH (x:Visit)-[:OF]->(p) } AS "
++    "visits, total";
++const char kGraphPageQuery[] =
++    "MATCH (p:Page {url: $url}) OPTIONAL MATCH "
++    "(p)-[:ON_SITE]->(s:Site) RETURN p.url AS url, p.title AS title, "
++    "s.host AS host, p.lastSeen AS lastSeen, COUNT { MATCH "
++    "(x:Visit)-[:OF]->(p) } AS visits, p.textLen AS textLen";
++const char kGraphRelatedQuery[] =
++    "MATCH (p:Page {url: $url})-[:HAS_CHUNK]->(q:Chunk) WHERE "
++    "q.embedding IS NOT NULL MATCH (c:Chunk) SEARCH c IN (VECTOR "
++    "INDEX chunk_embedding FOR q.embedding LIMIT 40) SCORE AS s MATCH "
++    "(o:Page)-[:HAS_CHUNK]->(c) WHERE o <> p WITH o, max(s) AS score "
++    "OPTIONAL MATCH (o)-[:ON_SITE]->(t:Site) RETURN o.url AS url, "
++    "o.title AS title, t.host AS host, score ORDER BY score DESC, url "
++    "LIMIT 12";
++const char kGraphLinkedQuery[] =
++    "MATCH (p:Page {url: "
++    "$url})<-[:OF]-(v:Visit)-[r:NEXT]-(w:Visit)-[:OF]->(o:Page) WHERE "
++    "o <> p WITH o, max(w.at) AS at, collect(DISTINCT CASE WHEN "
++    "startNode(r) = v THEN 'next' ELSE 'prev' END) AS dirs OPTIONAL "
++    "MATCH (o)-[:ON_SITE]->(t:Site) RETURN o.url AS url, o.title AS "
++    "title, t.host AS host, CASE WHEN 'next' IN dirs THEN 'next' ELSE "
++    "'prev' END AS dir ORDER BY at DESC, url LIMIT 12";
 +
 +std::vector<std::string> SchemaStatements(size_t dim) {
 +  std::vector<std::string> out = ToVector(kSchema);
@@ -1767,10 +2138,10 @@ index 0000000000..9f72325408
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_queries.h b/chrome/browser/caracol/memory/memory_queries.h
 new file mode 100644
-index 0000000000..7e33bdfc35
+index 0000000000..f66e15a2e0
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_queries.h
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,222 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -1832,6 +2203,16 @@ index 0000000000..7e33bdfc35
 +std::vector<std::string> CapRetentionStatements();
 +extern const char kCountChunksQuery[];  // -> [chunks]
 +extern const char kCountPagesQuery[];   // -> [pages]
++
++// Section 11: graph explorer. Shaped by memory_graph.h.
++extern const char kGraphTotalsQuery[];     // -> [pages, sites, chunks]
++extern const char kGraphSitesQuery[];      // -> [host, pages, lastSeen]
++extern const char kGraphSitePagesQuery[];  // host -> [url, title, lastSeen,
++                                           //          visits, total]
++extern const char kGraphPageQuery[];       // url -> [url, title, host,
++                                           //   lastSeen, visits, textLen]
++extern const char kGraphRelatedQuery[];    // url -> [url, title, host, score]
++extern const char kGraphLinkedQuery[];     // url -> [url, title, host, dir]
 +
 +// ------------------------------------------------------------ Batches
 +
@@ -2223,10 +2604,10 @@ index 0000000000..48caa2906d
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_service.cc b/chrome/browser/caracol/memory/memory_service.cc
 new file mode 100644
-index 0000000000..b03bf9e3db
+index 0000000000..be92c5447d
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_service.cc
-@@ -0,0 +1,1176 @@
+@@ -0,0 +1,1269 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -2248,6 +2629,7 @@ index 0000000000..b03bf9e3db
 +#include "chrome/browser/caracol/caracol_paths.h"
 +#include "chrome/browser/caracol/intelligence/intelligence_service.h"
 +#include "chrome/browser/caracol/memory/ask_history.h"
++#include "chrome/browser/caracol/memory/memory_graph.h"
 +#include "chrome/browser/caracol/memory/memory_limits.h"
 +#include "chrome/browser/caracol/memory/memory_policy.h"
 +#include "chrome/browser/caracol/memory/memory_service_factory.h"
@@ -3264,6 +3646,98 @@ index 0000000000..b03bf9e3db
 +          std::move(done)));
 +}
 +
++// ------------------------------------------------------------ Graph
++
++void MemoryService::GraphOverview(GraphCallback done) {
++  RunGraph({kGraphTotalsQuery, kGraphSitesQuery}, base::DictValue(),
++           base::BindOnce([](std::vector<QueryResult> r)
++                              -> base::expected<base::DictValue, std::string> {
++             return GraphOverviewResult(r[0], r[1]);
++           }),
++           std::move(done));
++}
++
++void MemoryService::GraphSite(std::string host, GraphCallback done) {
++  base::DictValue params = base::DictValue().Set("host", host);
++  RunGraph({kGraphSitePagesQuery}, std::move(params),
++           base::BindOnce(
++               [](const std::string& site, std::vector<QueryResult> r)
++                   -> base::expected<base::DictValue, std::string> {
++                 return GraphSiteResult(site, r[0]);
++               },
++               std::move(host)),
++           std::move(done));
++}
++
++void MemoryService::GraphRelated(GURL url, GraphCallback done) {
++  // The Page key, as the indexer stored it (contract 3.1). No key matches
++  // no page: "not in memory".
++  std::string key = NormalizePageUrl(url).value_or("");
++  RunGraph({kGraphPageQuery, kGraphRelatedQuery, kGraphLinkedQuery},
++           base::DictValue().Set("url", key),
++           base::BindOnce([](std::vector<QueryResult> r) {
++             return GraphRelatedResult(r[0], r[1], r[2]);
++           }),
++           std::move(done));
++}
++
++void MemoryService::RunGraph(std::vector<const char*> statements,
++                             base::DictValue params,
++                             GraphShape shape,
++                             GraphCallback done) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  done = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      std::move(done), base::unexpected(std::string(kStoppedError)));
++  if (state_ != State::kReady || !client_) {
++    std::move(done).Run(base::unexpected(std::string(
++        state_ == State::kOff ? kGraphMemoryOff : kGraphNotReady)));
++    return;
++  }
++  struct Job {
++    std::vector<QueryResult> results;
++    size_t pending = 0;
++    std::string error;
++    GraphShape shape;
++    GraphCallback done;
++  };
++  auto job = std::make_shared<Job>();
++  job->results.resize(statements.size());
++  job->pending = statements.size();
++  job->shape = std::move(shape);
++  job->done = std::move(done);
++  for (size_t i = 0; i < statements.size(); ++i) {
++    client_->Run(
++        statements[i], params.Clone(),
++        base::BindOnce(
++            [](base::WeakPtr<MemoryService> self,
++               std::shared_ptr<Job> graph_job, size_t slot,
++               base::expected<QueryResult, StoreError> result) {
++              // A stopped store: the wrapped `done` answers kStoppedError
++              // when the last statement callback drops the job.
++              if (!self) {
++                return;
++              }
++              if (result.has_value()) {
++                graph_job->results[slot] = std::move(*result);
++              } else if (graph_job->error.empty()) {
++                graph_job->error = GraphErrorLine(Describe(result.error()));
++              }
++              if (--graph_job->pending > 0) {
++                return;
++              }
++              if (!graph_job->error.empty()) {
++                std::move(graph_job->done)
++                    .Run(base::unexpected(std::move(graph_job->error)));
++                return;
++              }
++              std::move(graph_job->done)
++                  .Run(std::move(graph_job->shape)
++                           .Run(std::move(graph_job->results)));
++            },
++            weak_factory_.GetWeakPtr(), job, i));
++  }
++}
++
 +// ------------------------------------------------------------ Forget
 +
 +void MemoryService::ForgetSite(const std::string& host, DoneCallback done) {
@@ -3405,10 +3879,10 @@ index 0000000000..b03bf9e3db
 +}  // namespace caracol::memory
 diff --git a/chrome/browser/caracol/memory/memory_service.h b/chrome/browser/caracol/memory/memory_service.h
 new file mode 100644
-index 0000000000..0f9dd895fb
+index 0000000000..5b9ae40f3e
 --- /dev/null
 +++ b/chrome/browser/caracol/memory/memory_service.h
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,233 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -3436,6 +3910,7 @@ index 0000000000..0f9dd895fb
 +#include "chrome/browser/caracol/memory/memory_policy.h"
 +#include "components/keyed_service/core/keyed_service.h"
 +#include "components/prefs/pref_change_registrar.h"
++#include "url/gurl.h"
 +
 +class Profile;
 +
@@ -3471,6 +3946,10 @@ index 0000000000..0f9dd895fb
 +      base::expected<std::vector<SearchResult>, std::string /*error*/>)>;
 +  using DoneCallback =
 +      base::OnceCallback<void(bool ok, const std::string& error)>;
++  // The graph explorer (contract graph_explorer.md section 2): the result is
++  // already in the message shape; the error is the one line the page shows.
++  using GraphCallback =
++      base::OnceCallback<void(base::expected<base::DictValue, std::string>)>;
 +
 +  // Null when kCaracol is off or for profiles without the service (OTR).
 +  static MemoryService* GetForProfile(Profile* profile);
@@ -3495,6 +3974,13 @@ index 0000000000..0f9dd895fb
 +  void Search(SearchQuery query, SearchCallback done);
 +  // Pages last seen at or after `since`, newest first.
 +  void RecentPages(base::Time since, int limit, SearchCallback done);
++
++  // Graph explorer reads (memory_store.md section 11). `host` and `url` are
++  // checked by the caller (settings_input); a url not in the store rejects
++  // with "not in memory".
++  void GraphOverview(GraphCallback done);
++  void GraphSite(std::string host, GraphCallback done);
++  void GraphRelated(GURL url, GraphCallback done);
 +
 +  // Contract section 7. `host` like "example.com" (also removes subdomains).
 +  // Each also prunes the ask history (caracol.ask.history): ForgetSite the
@@ -3569,6 +4055,16 @@ index 0000000000..0f9dd895fb
 +                    size_t slot,
 +                    base::expected<QueryResult, StoreError> result);
 +  void Hydrate(std::shared_ptr<SearchJob> job, std::vector<FusedPage> pages);
++
++  // Graph explorer: runs `statements` in order with `params`; `shape` turns
++  // their results into the answer. A store error answers instead.
++  using GraphShape = base::OnceCallback<base::expected<base::DictValue,
++                                                       std::string>(
++      std::vector<QueryResult>)>;
++  void RunGraph(std::vector<const char*> statements,
++                base::DictValue params,
++                GraphShape shape,
++                GraphCallback done);
 +
 +  SEQUENCE_CHECKER(sequence_checker_);
 +  raw_ptr<Profile> profile_;

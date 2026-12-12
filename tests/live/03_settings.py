@@ -73,10 +73,18 @@ BAD = {
     "caracolAsk": [[], [1], [None], [""], [" \n\t "], ["a\u0001b"], ["a\rb"],
                    ["q" * 2001], [["q"]]],
     "caracolAskRemove": [[], ["1"], [-1], [None], [[1]], [{}]],
+    "caracolGraphSite": [[], [1], [None], [""], [" a.com"], ["exa mple.com"], ["a.com/x"],
+                         ["https://a.com"], ["e" * 254], ["a\u0001b.com"], ["a.com\n"],
+                         ["b\u00fccher.de"], ["*.a.com"], [["a.com"]], [{}]],
+    "caracolGraphRelated": [[], [1], [None], [""], ["not a url"], ["https://"],
+                            ["ftp://a.com/x"], ["file:///etc/passwd"],
+                            ["javascript:alert(1)"], ["chrome://caracol/ask"],
+                            ["https://user:pw@a.com/"], ["https://user@a.com/"],
+                            ["https://a.com/" + "p" * 2040], [["https://a.com/"]]],
 }
 # These take no input. They must answer (not hang) and change nothing.
 NO_INPUT = ["caracolGetState", "caracolStartReembed", "caracolAskCancel",
-            "caracolAskHistory", "caracolAskClearHistory"]
+            "caracolAskHistory", "caracolAskClearHistory", "caracolGraphOverview"]
 
 
 def stable(state):
