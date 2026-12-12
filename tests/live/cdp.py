@@ -248,7 +248,7 @@ class Browser:
     """One browser process with its own temporary user data dir."""
 
     def __init__(self, app=None, disable_features=(), extra_args=(),
-                 seed_prefs=None, user_data_dir=None):
+                 seed_prefs=None, user_data_dir=None, first_url="about:blank"):
         self.app = app or find_app()
         self.own_dir = user_data_dir is None
         self.user_data_dir = user_data_dir or os.path.realpath(
@@ -270,7 +270,8 @@ class Browser:
             args.append("--headless=new")
         if os.environ.get("CARACOL_MOCK_KEYCHAIN") == "1":
             args.append("--use-mock-keychain")
-        args.append("about:blank")
+        if first_url:  # None: no URL, so the browser opens its own start page
+            args.append(first_url)
         # A profile that was used before keeps the port file of its last run.
         stale = os.path.join(self.user_data_dir, "DevToolsActivePort")
         if os.path.exists(stale):

@@ -29,10 +29,10 @@ index 5386c5281d..1356af369b 100644
      "//chrome/browser/push_messaging:impl",
 diff --git a/chrome/browser/caracol/BUILD.gn b/chrome/browser/caracol/BUILD.gn
 new file mode 100644
-index 0000000000..2a913fd738
+index 0000000000..beeb428850
 --- /dev/null
 +++ b/chrome/browser/caracol/BUILD.gn
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,94 @@
 +# Copyright 2026 The Caracol Authors
 +# SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -102,7 +102,11 @@ index 0000000000..2a913fd738
 +    "//chrome/browser/caracol/supervisor",
 +    "//chrome/browser/caracol/tabfs:impl",
 +    "//chrome/browser/caracol/ui",
++    "//chrome/browser/prefs:util",
++    "//chrome/browser/profiles:profile",
++    "//chrome/common:constants",
 +    "//components/pref_registry",
++    "//components/prefs",
 +    "//content/public/browser",
 +  ]
 +  # The TabFS File Provider extension; build-caracol.sh copies it into
@@ -346,23 +350,29 @@ index 0000000000..bcbb81f702
 +#endif  // CHROME_BROWSER_CARACOL_CARACOL_TAB_HELPERS_H_
 diff --git a/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.cc b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.cc
 new file mode 100644
-index 0000000000..d3c582e1ca
+index 0000000000..00406238b7
 --- /dev/null
 +++ b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.cc
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,70 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
 +#include "chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h"
 +
 +#include <memory>
++#include <utility>
 +
++#include "base/values.h"
 +#include "chrome/browser/caracol/caracol_features.h"
 +#include "chrome/browser/caracol/intelligence/intelligence_service_factory.h"
 +#include "chrome/browser/caracol/memory/memory_service_factory.h"
 +#include "chrome/browser/caracol/supervisor/helper_supervisor.h"
 +#include "chrome/browser/caracol/tabfs/tabfs_service_factory.h"
 +#include "chrome/browser/caracol/ui/caracol_ui.h"
++#include "chrome/browser/prefs/session_startup_pref.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
 +#include "content/public/browser/webui_config_map.h"
 +
 +namespace {
@@ -391,6 +401,24 @@ index 0000000000..d3c582e1ca
 +      std::make_unique<caracol::CaracolUIConfig>());
 +}
 +
++void ChromeBrowserMainExtraPartsCaracol::PostProfileInit(
++    Profile* profile,
++    bool is_initial_profile) {
++  if (!caracol::IsCaracolEnabled() || !profile->IsRegularProfile()) {
++    return;
++  }
++  // Caracol starts on the ask page (owner, 2026-12-11). Only the defaults
++  // change: the user's choice in Settings > On startup wins, a URL on the
++  // command line wins, and nothing is written to the profile.
++  PrefService* prefs = profile->GetPrefs();
++  prefs->SetDefaultPrefValue(prefs::kRestoreOnStartup,
++                             base::Value(SessionStartupPref::kPrefValueURLs));
++  base::ListValue urls;
++  urls.Append("chrome://caracol/ask");
++  prefs->SetDefaultPrefValue(prefs::kURLsToRestoreOnStartup,
++                             base::Value(std::move(urls)));
++}
++
 +void ChromeBrowserMainExtraPartsCaracol::PostMainMessageLoopRun() {
 +  if (auto* supervisor = caracol::HelperSupervisor::Get()) {
 +    supervisor->Shutdown();
@@ -398,10 +426,10 @@ index 0000000000..d3c582e1ca
 +}
 diff --git a/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h
 new file mode 100644
-index 0000000000..6a99a2df86
+index 0000000000..568ea147ff
 --- /dev/null
 +++ b/chrome/browser/caracol/chrome_browser_main_extra_parts_caracol.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,26 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -423,6 +451,7 @@ index 0000000000..6a99a2df86
 +
 +  // ChromeBrowserMainExtraParts:
 +  void PreProfileInit() override;
++  void PostProfileInit(Profile* profile, bool is_initial_profile) override;
 +  void PostMainMessageLoopRun() override;
 +};
 +
@@ -7594,10 +7623,10 @@ index 0000000000..75b496edde
 +#endif  // CHROME_BROWSER_CARACOL_UI_SETTINGS_INPUT_H_
 diff --git a/chrome/browser/caracol/ui/settings_input_unittest.cc b/chrome/browser/caracol/ui/settings_input_unittest.cc
 new file mode 100644
-index 0000000000..0c97119068
+index 0000000000..141fc2f256
 --- /dev/null
 +++ b/chrome/browser/caracol/ui/settings_input_unittest.cc
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,265 @@
 +// Copyright 2026 The Caracol Authors
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
@@ -7766,7 +7795,9 @@ index 0000000000..0c97119068
 +  EXPECT_FALSE(ParseGraphUrl(base::Value("")));
 +  EXPECT_FALSE(ParseGraphUrl(base::Value("not a url")));
 +  EXPECT_FALSE(ParseGraphUrl(base::Value("https://")));
-+  EXPECT_FALSE(ParseGraphUrl(base::Value("http://a b.com/")));
++  // GURL accepts "http://a b.com/" (the host becomes a%20b.com); such a URL is
++  // in no store, so the service answers "not in memory".
++  EXPECT_FALSE(ParseGraphUrl(base::Value("http://[::1/")));
 +  EXPECT_FALSE(ParseGraphUrl(base::Value("ftp://a.com/x")));
 +  EXPECT_FALSE(ParseGraphUrl(base::Value("file:///etc/passwd")));
 +  EXPECT_FALSE(ParseGraphUrl(base::Value("javascript:alert(1)")));
