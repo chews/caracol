@@ -4,6 +4,7 @@ chrome://caracol/ask; the user's own "On startup" setting wins; with the feature
 off the stock start page stays; nothing is written to the profile for it."""
 import json
 import os
+import shutil
 import time
 
 from cdp import Browser, Report, wait_for
@@ -33,12 +34,22 @@ report.check("the start page is a default: no startup setting is written to the 
              str(session_prefs(browser)))
 browser.remove_profile()
 
-# 5 = "Open the New Tab page", chosen by the user in Settings > On startup.
-with Browser(first_url=None, seed_prefs={"session": {"restore_on_startup": 5}}) as browser:
-    tabs = first_tabs(browser)
+# The user chooses "Open the New Tab page" (5) on the real settings page. A value
+# written into the Preferences file by hand does not count: Chromium tracks this
+# pref and drops a value without its signature.
+browser = Browser(first_url="chrome://settings/onStartup")
+page = browser.new_page("chrome://settings/onStartup")
+time.sleep(3)
+page.evaluate("window.__r = ''; chrome.settingsPrivate.setPref("
+              "'session.restore_on_startup', 5, '', ok => { window.__r = String(ok); })")
+wait_for(lambda: page.evaluate("window.__r") == "true", 10, 0.3)
+browser.keep = True
+browser.close(wait=60)
+with Browser(first_url=None, user_data_dir=browser.user_data_dir) as again:
+    tabs = first_tabs(again)
     report.check("the user's 'Open the New Tab page' wins",
                  len(tabs) == 1 and not tabs[0].startswith("chrome://caracol"), str(tabs))
-browser.remove_profile()
+shutil.rmtree(browser.user_data_dir, ignore_errors=True)
 
 with Browser(first_url=None, disable_features=["Caracol"]) as browser:
     tabs = first_tabs(browser)

@@ -289,14 +289,15 @@ class Browser:
         self.removed = False
         _browsers.append(self)
         port_file = os.path.join(self.user_data_dir, "DevToolsActivePort")
-        deadline = time.monotonic() + 40
+        start_wait = int(os.environ.get("CARACOL_START_WAIT", "40"))  # a loaded Mac needs more
+        deadline = time.monotonic() + start_wait
         while not os.path.exists(port_file):
             if self.process.poll() is not None:
                 raise CdpError(f"browser exited with {self.process.returncode} at start "
                                f"(see {self.log_path})")
             if time.monotonic() > deadline:
                 self.process.terminate()
-                raise CdpError("browser did not open its DevTools port in 40 s")
+                raise CdpError(f"browser did not open its DevTools port in {start_wait} s")
             time.sleep(0.2)
         time.sleep(0.2)
         with open(port_file) as f:
